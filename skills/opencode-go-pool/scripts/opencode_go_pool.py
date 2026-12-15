@@ -6,7 +6,10 @@ exposes deepseek-v4.1-flash gets a user-scope agent profile in ~/.zcode/agents
 (oc-go-1.md, oc-go-2.md, ...). The Agent tool has no per-call model parameter,
 so these profiles are how a subagent gets pinned to a specific OpenCode Go
 account. `next` rotates through the pool round-robin using a cursor in
-~/.zcode/cli/opencode-go-pool/state.json.
+~/.zcode/cli/opencode-go-pool/state.json, where `sync` also remembers the
+last --model / --thought-level so omitting them reuses those values. An
+explicit --model that no enabled provider offers is rejected without
+changing the pool.
 """
 import argparse
 import json
@@ -185,6 +188,14 @@ def clean_text(value):
     return str(value).replace('"', "'").replace("\n", " ").strip()
 
 
+def is_managed(path):
+    """True if path is an existing file carrying this tool's managed marker."""
+    try:
+        return path.is_file() and MANAGED_MARKER in path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+
+
 def render_profile(slot, thought_level=None):
     name = slot["profile"]
     pid = slot["providerId"]
@@ -228,70 +239,93 @@ def save_state(state_path, state):
 
 
 def cmd_sync(args):
-    pool = discover_pool(args.provider_config, args.model)
     agents_dir = Path(args.agents_dir)
-    agents_dir.mkdir(parents=True, exist_ok=True)
     state = load_state(args.state)
-    old_by_pid = {s.get("providerId"): s for s in state.get("slots", []) if s.get("providerId")}
 
-    # Reuse profile slot numbers from previous state; allocate fresh ones after max.
-    used_nums = set()
-    for s in state.get("slots", []):
+    # Omitted flags reuse the values from the previous sync.
+    model = args.model or state.get("modelId") or DEFAULT_MODEL
+    if args.thought_level is None:
+        thought_level = state.get("thoughtLevel") or None
+    else:
+        thought_level = None if args.thought_level.lower() == "none" else args.thought_level
+
+    pool = discover_pool(args.provider_config, model)
+    if args.model and not pool:
+        # An explicit --model that nothing offers is a typo or a model that is not
+        # enabled yet; refuse rather than empty the working pool.
+        checked = ", ".join(opencode_go_provider_ids(args.provider_config)) or "none configured"
+        raise SystemExit(
+            f"error: no enabled OpenCode Go provider offers {model} (checked: {checked}). "
+            f"Pool left unchanged: {len(state.get('slots', []))} slot(s) for "
+            f"{state.get('modelId') or DEFAULT_MODEL}. Enable {model} for a provider in ZCode, "
+            "then re-run sync."
+        )
+    agents_dir.mkdir(parents=True, exist_ok=True)
+
+    # Slot numbers stick to a provider, even one that leaves the pool (e.g. it lacks the
+    # requested model) and comes back; a new provider gets the next free number.
+    slot_of = dict(state.get("slotOf") or {})
+    for s in state.get("slots", []):  # state written before slotOf existed
         m = PROFILE_NAME_RE.match(str(s.get("profile") or ""))
-        if m:
-            used_nums.add(int(m.group(1)))
-    next_num = max(used_nums) + 1 if used_nums else 1
+        if m and s.get("providerId"):
+            slot_of.setdefault(s.get("providerId"), int(m.group(1)))
+    next_num = max(slot_of.values(), default=0) + 1
 
     new_slots = []
     seen_nums = set()
     for p in pool:
         pid = p["providerId"]
-        prev = old_by_pid.get(pid)
-        if prev:
-            m = PROFILE_NAME_RE.match(str(prev.get("profile") or ""))
-            if m and int(m.group(1)) not in seen_nums:
-                num = int(m.group(1))
-            else:
-                num = next_num
-                next_num += 1
-        else:
+        num = slot_of.get(pid)
+        if num is None or num in seen_nums:
             num = next_num
             next_num += 1
+        slot_of[pid] = num
         seen_nums.add(num)
         slot = dict(p)
         slot["slot"] = num
         slot["profile"] = f"oc-go-{num}"
-        slot["modelId"] = args.model
+        slot["modelId"] = model
         new_slots.append(slot)
 
     active_pids = {s["providerId"] for s in new_slots}
-    removed = [s for s in state.get("slots", []) if s.get("providerId") not in active_pids]
-    removed_profiles = []
-    for s in removed:
-        name = str(s.get("profile") or "")
-        if not PROFILE_NAME_RE.match(name):
-            continue
+    active_names = {s["profile"] for s in new_slots}
+
+    # Never replace a profile this tool doesn't manage.
+    for name in sorted(active_names):
         path = agents_dir / f"{name}.md"
+        if path.exists() and not is_managed(path):
+            raise SystemExit(
+                f"error: refusing to overwrite {path}: it is not managed by opencode-go-pool. "
+                "Remove or rename it, then re-run sync."
+            )
+
+    # Remove managed profiles that are no longer in the pool. Scan the directory
+    # rather than the old state, so orphans go too if state.json was lost.
+    removed_profiles = []
+    for path in sorted(agents_dir.glob("*.md")):
+        if path.stem in active_names or not PROFILE_NAME_RE.match(path.stem):
+            continue
+        if not is_managed(path):
+            continue
         try:
-            if path.is_file():
-                text = path.read_text(encoding="utf-8", errors="ignore")
-                if MANAGED_MARKER in text:
-                    path.unlink()
-                    removed_profiles.append(name)
+            path.unlink()
+            removed_profiles.append(path.stem)
         except OSError:
             pass
 
     changed = []
     for slot in new_slots:
         path = agents_dir / f"{slot['profile']}.md"
-        content = render_profile(slot, args.thought_level)
+        content = render_profile(slot, thought_level)
         old = path.read_text(encoding="utf-8") if path.is_file() else None
         if old != content:
             atomic_write(path, content)
             changed.append(slot["profile"])
 
     state["slots"] = new_slots
-    state["modelId"] = args.model
+    state["slotOf"] = slot_of
+    state["modelId"] = model
+    state["thoughtLevel"] = thought_level
     state["version"] = 1
     if new_slots:
         state["cursor"] = state["cursor"] % len(new_slots)
@@ -299,12 +333,12 @@ def cmd_sync(args):
         state["cursor"] = 0
     save_state(args.state, state)
 
-    log(f"pool: {len(new_slots)} provider(s) for {args.model}")
+    log(f"pool: {len(new_slots)} provider(s) for {model}")
     for s in new_slots:
         log(f"  {s['profile']}: {s['providerId']} ({s['providerName']}) -> {s['providerId']}/{s['modelId']}")
     for pid in opencode_go_provider_ids(args.provider_config):
         if pid not in active_pids:
-            log(f"  skipped: {pid} (model {args.model} not enabled/available)")
+            log(f"  skipped: {pid} (model {model} not enabled/available)")
     if changed:
         log(f"written: {', '.join(changed)} ({agents_dir})")
     if removed_profiles:
@@ -318,6 +352,7 @@ def cmd_status(args):
     state = load_state(args.state)
     slots = state.get("slots", [])
     log(f"model: {state.get('modelId', DEFAULT_MODEL)}")
+    log(f"thought level: {state.get('thoughtLevel') or '(model default)'}")
     log(f"cursor: {state.get('cursor', 0)}")
     log(f"pool: {len(slots)}")
     for i, s in enumerate(slots):
@@ -409,10 +444,12 @@ def build_parser():
     sub = p.add_subparsers(dest="command", required=True)
 
     s = sub.add_parser("sync", help="discover OpenCode Go providers and write agent profiles")
-    s.add_argument("--model", default=DEFAULT_MODEL)
-    s.add_argument("--thought-level", default=None, help="optional reasoning level (e.g. high)")
+    s.add_argument("--model", default=None,
+                   help=f"model to pin (default: the previous sync's model, else {DEFAULT_MODEL})")
+    s.add_argument("--thought-level", default=None,
+                   help="reasoning level (e.g. high); default: the previous sync's value; 'none' removes it")
 
-    sub.add_parser("status", help="show current pool slots and cursor")
+    sub.add_parser("status", help="show current model, thought level, pool slots and cursor")
 
     n = sub.add_parser("next", help="pick next N profiles round-robin and advance cursor")
     n.add_argument("count", nargs="?", type=int, default=1)
