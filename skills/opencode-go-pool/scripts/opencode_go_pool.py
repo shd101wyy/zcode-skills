@@ -41,7 +41,8 @@ USAGE_URL = "https://opencode.ai/inference/go/v1/usage"
 # Cloudflare rejects urllib's default User-Agent on this endpoint.
 HTTP_USER_AGENT = "zcode-skills-opencode-go-pool/1.0"
 USAGE_WINDOWS = ("rolling", "weekly", "monthly")
-USAGE_CACHE_TTL = 60  # seconds a fetched usage result is reused by later `next` calls
+USAGE_CACHE_TTL = 60  # seconds an account's usage result (success or failure) is reused, whatever asks for it
+RATE_LIMIT_BACKOFF = 600  # seconds to hold a result after the endpoint answered HTTP 429
 DEFAULT_RESERVE = 5  # percent that must be left in every window to be a first-choice pick
 
 SYSTEM_PROMPT = """You are a general-purpose subagent running on the OpenCode Go provider pool.
@@ -286,7 +287,7 @@ def load_state(state_path):
         "picked": {str(k): v for k, v in picked.items() if isinstance(v, int)},
         "pickSeq": state.get("pickSeq") if isinstance(state.get("pickSeq"), int) else 0,
         "usageCache": {str(k): v for k, v in cache.items()
-                       if isinstance(v, dict) and isinstance(v.get("windows"), dict)},
+                       if isinstance(v, dict) and (isinstance(v.get("windows"), dict) or isinstance(v.get("error"), str))},
         "models": models,
     }
 
@@ -323,16 +324,21 @@ def parse_windows(payload):
 
 
 def fetch_usage_map(keys, provider_ids, cache, refresh):
-    """providerId -> {"windows": {...}} or {"error": text}; a result is reused
-    for USAGE_CACHE_TTL seconds so back-to-back `next` calls make one request."""
+    """providerId -> {"windows": {...}} or {"error": text}.
+
+    Each account is asked at most once per USAGE_CACHE_TTL seconds, whichever
+    command asks first: successes and failures are both cached in state.json, so
+    a rejected key is not re-queried on every call. A 429 is held longer.
+    """
     now = time.time()
     result = {}
     todo = []
     for pid in provider_ids:
         hit = cache.get(pid) or {}
-        fresh = not refresh and now - float(hit.get("ts") or 0) < USAGE_CACHE_TTL
+        fresh = (not refresh and now - float(hit.get("ts") or 0) < float(hit.get("ttl") or 0)
+                 and ("windows" in hit or "error" in hit))
         if fresh:
-            result[pid] = {"windows": hit["windows"]}
+            result[pid] = {"windows": hit["windows"]} if "windows" in hit else {"error": hit["error"]}
         else:
             todo.append(pid)
 
@@ -342,16 +348,32 @@ def fetch_usage_map(keys, provider_ids, cache, refresh):
             return pid, {"error": "no apiKey in provider config"}
         status, payload = fetch_usage(key)
         if status != 200 or not isinstance(payload, dict):
-            return pid, {"error": str(payload)}
+            res = {"error": str(payload)}
+            if status == 429:
+                res["ttl"] = RATE_LIMIT_BACKOFF
+            return pid, res
         return pid, {"windows": parse_windows(payload)}
 
     if todo:
         with ThreadPoolExecutor(max_workers=min(4, len(todo))) as pool:
             for pid, res in pool.map(work, todo):
                 result[pid] = res
-                if "windows" in res:
-                    cache[pid] = {"ts": now, "windows": res["windows"]}
+                cache[pid] = {"ts": now, "ttl": res.pop("ttl", USAGE_CACHE_TTL), **res}
     return result
+
+
+def note_shared_accounts(slots, usage):
+    """Providers whose billing-cycle reset matches are most likely one account."""
+    by_reset = {}
+    for s in slots:
+        windows = (usage.get(s["providerId"]) or {}).get("windows") or {}
+        reset = (windows.get("monthly") or {}).get("resetsAt")
+        if reset:
+            by_reset.setdefault(reset, []).append(s["providerId"])
+    for reset, pids in by_reset.items():
+        if len(pids) > 1:
+            note(f"{', '.join(pids)} report the same billing-cycle reset ({reset}): most likely one OpenCode Go "
+                 "account, which shares a single allowance, so spreading work between them adds no headroom")
 
 
 def usage_left(windows):
@@ -608,6 +630,7 @@ def cmd_next(args):
                 note(f"{s['profile']}: low on allowance ({usage_col[s['providerId']]})")
         if tiers[0][0] == 2:
             note("every account with known usage is low on allowance; picking the least used")
+        note_shared_accounts(slots, usage)
         picks = ranked if each else [ranked[i % len(ranked)] for i in range(count)]
         for s in picks:
             state["pickSeq"] += 1
@@ -639,18 +662,17 @@ def cmd_usage(args):
         raise SystemExit("error: no OpenCode Go providers found; run `sync` first")
 
     results = []
+    usage = fetch_usage_map(keys, pids, state["usageCache"], args.refresh)
+    save_state(args.state, state)
     for pid in pids:
         base = {"providerId": pid, "providerName": names.get(pid) or pid,
                 "slot": slot_of.get(pid), "profiles": profiles.get(pid, [])}
-        key = keys.get(pid)
-        if not key:
-            results.append({**base, "error": "no apiKey in provider config"})
-            continue
-        status, payload = fetch_usage(key)
-        if status != 200 or not isinstance(payload, dict):
-            results.append({**base, "error": str(payload)})
-            continue
-        results.append({**base, "usage": parse_windows(payload)})
+        info = usage.get(pid) or {}
+        if "windows" in info:
+            results.append({**base, "usage": info["windows"]})
+        else:
+            results.append({**base, "error": info.get("error", "no data")})
+    note_shared_accounts([{"providerId": pid} for pid in pids], usage)
 
     if args.json:
         log(json.dumps(results, ensure_ascii=False, indent=2))
@@ -697,6 +719,8 @@ def build_parser():
 
     u = sub.add_parser("usage", help="fetch OpenCode Go usage limits for each account's API key")
     u.add_argument("--json", action="store_true", help="print raw JSON results")
+    u.add_argument("--refresh", action="store_true",
+                   help=f"do not reuse results fetched in the last {USAGE_CACHE_TTL} seconds")
     return p
 
 

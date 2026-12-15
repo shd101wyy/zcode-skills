@@ -33,7 +33,7 @@ State (slots, cursors, per-model thought level) lives outside the skill, in `~/.
 4. Spawn one `Agent` tool call per line, **all in a single message** so they run concurrently, with `subagent_type` = the profile name. Never pass a model — the profile pins it.
 5. Report each subagent's answer plus the provider it ran on (the `providerId` column).
 
-`status`/`next` are Bash calls and may prompt for approval depending on the session's permission mode. `next` makes one HTTP request per account (reused for 60 s, `--refresh` to force).
+`status`/`next` are Bash calls and may prompt for approval depending on the session's permission mode. Usage is requested at most once per account per minute and cached in `state.json` — successes and failures alike, whichever of `next` / `usage` asks first; `--refresh` forces a request.
 
 ## How accounts are ranked
 
@@ -82,6 +82,9 @@ Global options: `--provider-config <path>`, `--agents-dir <path>`, `--state <pat
 - The script reads each provider's key from `provider_config.json` (`providerRules[].config.access.apiKey`) at runtime. It **never prints or logs the key** — do not echo provider config contents or pass keys on a command line.
 - Cloudflare blocks Python's default urllib User-Agent (HTTP 403 `error 1010`); the script sets its own `User-Agent`. Anything else calling the endpoint (curl is fine) needs a non-default UA.
 - All paid models share one allowance per account; a `rate-limited` window means switch to another account or wait for `resetsAt`.
+- The docs state no rate limit for this endpoint. The script still asks at most once per account per minute and caches failures, so a rejected key is not re-queried on every call; a 429 is held for 10 minutes.
+- HTTP `401` means the key is invalid, `403` that Go doesn't cover it. Such an account ranks as *usage unknown* — tell the user instead of retrying.
+- Keys of one account share its allowance. Providers reporting the same billing-cycle reset are most likely one account; `next` and `usage` warn about it, because spreading work between them adds no headroom.
 
 ## Verifying which provider actually ran
 

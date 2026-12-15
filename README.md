@@ -12,9 +12,20 @@ Personal collection of skills for [ZCode](https://zcode.z.ai).
 skills/<name>/
   SKILL.md               # skill definition (frontmatter: name, description)
   scripts/               # helper scripts the skill runs
+  tests/                 # stdlib unittest files; no network, no API keys
 ```
 
 Skills are plain directories: `SKILL.md` plus any helper scripts. Runtime state and generated files never live inside a skill directory — the skill's `SKILL.md` says where they go (e.g. `~/.zcode/agents/`, `~/.zcode/cli/...`).
+
+## Development
+
+Run the tests from the repository root. They use only the standard library and need no network or API keys — the usage endpoint is replaced with a fake:
+
+```bash
+python3 -m unittest discover -s skills/opencode-go-pool/tests -v
+```
+
+GitHub Actions runs them on every push and pull request (`.github/workflows/ci.yml`).
 
 ## Quick start on a new machine
 
@@ -161,6 +172,8 @@ slot 1  opencode-go-responses (OpenCode Go (Responses))
 `percent` is **used** (0–100). `rolling` is the 5-hour window (20% of the monthly allowance), `weekly` resets Monday 00:00 UTC (50%), `monthly` is the full allowance. `status=rate-limited` means that window is exhausted.
 
 `next` ranks accounts with these numbers. Rate-limited accounts are never picked. Among the rest, the account with the most left in its tightest window goes first (ties: most monthly left, then weekly), so no window is run into the ground while another account has room. An account with less than 5% left in any window (`--reserve`) is only used when nothing healthier exists, and an account whose usage can't be read (for example a rejected key) comes between the two. If no usage can be read at all, `next` falls back to rotating by least-recently-used; `--by rr` is always plain round-robin.
+
+Usage is requested at most once per account per minute. `next` and `usage` share that cache in `state.json`, failures included, so a rejected key is not re-queried on every call; `--refresh` forces a request. OpenCode documents no rate limit for the endpoint itself. A `401` means the key is invalid and a `403` that Go doesn't cover it — such an account ranks as *usage unknown*. Providers that report the same billing-cycle reset are most likely one account, whose keys share a single allowance; `next` and `usage` print a warning then.
 
 **Timing rule:** ZCode snapshots agent profiles at the start of a turn. If `sync` created a *new* profile during the current turn, it becomes selectable from the next turn (send any message, e.g. "continue"), then spawn. Profiles that already existed are selectable immediately in a new session.
 
