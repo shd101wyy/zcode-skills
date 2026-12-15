@@ -136,10 +136,23 @@ Useful script options:
 ```bash
 python3 -I <skill-dir>/scripts/opencode_go_pool.py status
 python3 -I <skill-dir>/scripts/opencode_go_pool.py next 2
+python3 -I <skill-dir>/scripts/opencode_go_pool.py usage            # per-account usage limits
+python3 -I <skill-dir>/scripts/opencode_go_pool.py usage --json
 python3 -I <skill-dir>/scripts/opencode_go_pool.py sync --model deepseek-v4.1-flash --thought-level high
 # global overrides:
 python3 -I <skill-dir>/scripts/opencode_go_pool.py --provider-config <path> --agents-dir <path> --state <path> ...
 ```
+
+`usage` prints each OpenCode Go account's limits from `https://opencode.ai/inference/go/v1/usage` (keyed by the API key already in `provider_config.json`; the key is never printed):
+
+```
+oc-go-1 opencode-go-responses (OpenCode Go (Responses))
+  rolling    1% used  status=ok  resetsAt=2026-12-15T17:22:16.000Z
+  weekly    30% used  status=ok  resetsAt=2026-12-21T00:00:00.000Z
+  monthly   29% used  status=ok  resetsAt=2027-01-09T05:58:53.000Z
+```
+
+`percent` is **used** (0–100). `rolling` is the 5-hour window (20% of the monthly allowance), `weekly` resets Monday 00:00 UTC (50%), `monthly` is the full allowance. `status=rate-limited` means that window is exhausted.
 
 **Timing rule:** ZCode snapshots agent profiles at the start of a turn. If `sync` created a *new* profile during the current turn, it becomes selectable from the next turn (send any message, e.g. "continue"), then spawn. Profiles that already existed are selectable immediately in a new session.
 

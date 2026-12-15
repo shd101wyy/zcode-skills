@@ -14,6 +14,8 @@ import os
 import re
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 DEFAULT_MODEL = "deepseek-v4.1-flash"
@@ -24,6 +26,11 @@ DEFAULT_STATE = HOME / ".zcode" / "cli" / "opencode-go-pool" / "state.json"
 
 PROFILE_NAME_RE = re.compile(r"^oc-go-(\d+)$")
 MANAGED_MARKER = "managed-by: opencode-go-pool"
+
+USAGE_URL = "https://opencode.ai/inference/go/v1/usage"
+# Cloudflare rejects urllib's default User-Agent on this endpoint.
+HTTP_USER_AGENT = "zcode-skills-opencode-go-pool/1.0"
+USAGE_WINDOWS = ("rolling", "weekly", "monthly")
 
 SYSTEM_PROMPT = """You are a general-purpose subagent running on the OpenCode Go provider pool.
 Complete the task assigned by the caller using the tools available to you.
@@ -130,6 +137,48 @@ def opencode_go_provider_ids(config_path):
         if pid and ("opencode-go" in pid.lower() or "opencode-go" in template or "opencode go" in name):
             ids.append(pid)
     return ids
+
+
+def provider_api_keys(config_path):
+    """Map enabled OpenCode Go provider id -> API key (never log the values)."""
+    config = load_json(config_path) or {}
+    root = config.get("config") or {}
+    rules = (root.get("providerConfigRules") or {}).get("providerRules") or []
+    keys = {}
+    for rule in rules:
+        if rule.get("enabled") is False:
+            continue
+        pid = str(rule.get("providerId") or "").strip()
+        name = str(rule.get("providerName") or "").lower()
+        template = str(rule.get("templateId") or "").lower()
+        if not pid or not ("opencode-go" in pid.lower() or "opencode-go" in template or "opencode go" in name):
+            continue
+        access = (rule.get("config") or {}).get("access") or {}
+        key = access.get("apiKey")
+        if isinstance(key, str) and key.strip():
+            keys[pid] = key.strip()
+    return keys
+
+
+def fetch_usage(api_key, timeout=15):
+    """GET the OpenCode Go usage endpoint. Returns (status, payload_or_error_text)."""
+    req = urllib.request.Request(
+        USAGE_URL,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": HTTP_USER_AGENT,
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            return resp.status, json.loads(body)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:200]
+        return exc.code, f"HTTP {exc.code}: {detail}"
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"
 
 
 def clean_text(value):
@@ -294,6 +343,64 @@ def cmd_next(args):
     return 0
 
 
+def cmd_usage(args):
+    state = load_state(args.state)
+    slots = state.get("slots", [])
+    keys = provider_api_keys(args.provider_config)
+    providers = []
+    seen = set()
+    for s in slots:
+        pid = s.get("providerId")
+        if pid and pid not in seen:
+            seen.add(pid)
+            providers.append((pid, s.get("providerName") or pid, s.get("profile") or ""))
+    for pid in keys:
+        if pid not in seen:
+            seen.add(pid)
+            providers.append((pid, pid, ""))
+    if not providers:
+        raise SystemExit("error: no OpenCode Go providers found; run `sync` first")
+
+    results = []
+    for pid, name, profile in providers:
+        key = keys.get(pid)
+        if not key:
+            results.append({"providerId": pid, "providerName": name, "profile": profile,
+                            "error": "no apiKey in provider config"})
+            continue
+        status, payload = fetch_usage(key)
+        if status != 200 or not isinstance(payload, dict):
+            results.append({"providerId": pid, "providerName": name, "profile": profile,
+                            "error": str(payload)})
+            continue
+        usage = payload.get("usage") or {}
+        windows = {}
+        for win in USAGE_WINDOWS:
+            w = usage.get(win) or {}
+            windows[win] = {
+                "status": w.get("status"),
+                "percent": w.get("percent"),
+                "resetsAt": w.get("resetsAt"),
+            }
+        results.append({"providerId": pid, "providerName": name, "profile": profile,
+                        "usage": windows})
+
+    if args.json:
+        log(json.dumps(results, ensure_ascii=False, indent=2))
+        return 0
+
+    for r in results:
+        tag = f"{r['profile']} " if r.get("profile") else ""
+        log(f"{tag}{r['providerId']} ({r['providerName']})")
+        if r.get("error"):
+            log(f"  error: {r['error']}")
+            continue
+        for win in USAGE_WINDOWS:
+            w = r["usage"][win]
+            log(f"  {win:<8} {str(w.get('percent')):>3}% used  status={w.get('status')}  resetsAt={w.get('resetsAt')}")
+    return 0
+
+
 def build_parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--provider-config", default=str(DEFAULT_PROVIDER_CONFIG))
@@ -309,6 +416,9 @@ def build_parser():
 
     n = sub.add_parser("next", help="pick next N profiles round-robin and advance cursor")
     n.add_argument("count", nargs="?", type=int, default=1)
+
+    u = sub.add_parser("usage", help="fetch OpenCode Go usage limits for each provider's API key")
+    u.add_argument("--json", action="store_true", help="print raw JSON results")
     return p
 
 
@@ -320,6 +430,8 @@ def main(argv=None):
         return cmd_status(args)
     if args.command == "next":
         return cmd_next(args)
+    if args.command == "usage":
+        return cmd_usage(args)
     return 2
 
 

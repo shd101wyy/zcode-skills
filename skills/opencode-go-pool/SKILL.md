@@ -1,6 +1,6 @@
 ---
 name: opencode-go-pool
-description: Use when the user wants to run work on every OpenCode Go provider/account in turn (round-robin), e.g. "spawn one deepseek-v4.1-flash subagent from each OpenCode Go provider", "spawn subagents from the OpenCode Go pool", "use the next OpenCode Go account", or when adding/removing OpenCode Go providers in the pool. Covers syncing per-provider agent profiles and spawning subagents pinned to each provider.
+description: Use when the user wants to run work on every OpenCode Go provider/account in turn (round-robin), e.g. "spawn one deepseek-v4.1-flash subagent from each OpenCode Go provider", "spawn subagents from the OpenCode Go pool", "use the next OpenCode Go account", "check OpenCode Go usage limits/remaining quota", or when adding/removing OpenCode Go providers in the pool. Covers syncing per-provider agent profiles, spawning subagents pinned to each provider, and reading each account's OpenCode Go usage limits from its API key.
 ---
 
 # OpenCode Go provider pool
@@ -59,8 +59,16 @@ Agent profiles are snapshotted at the **start of a turn**. If `sync` just create
 - `sync [--model deepseek-v4.1-flash] [--thought-level high]` — discover providers, write profiles, update state.
 - `status` — show pool, cursor, and which slot is next (`*`).
 - `next <N>` — print next N slots round-robin and advance the cursor.
+- `usage [--json]` — query OpenCode Go's usage endpoint for each provider's API key: `rolling` (5-hour window, 20% of the monthly allowance), `weekly` (50%, resets Monday 00:00 UTC), `monthly`. `percent` is **used** (0–100), `status` is `ok` or `rate-limited`, `resetsAt` is ISO 8601. Use this before spawning when the user asks which account has headroom, or to skip a rate-limited account.
 
 Global options: `--provider-config <path>`, `--agents-dir <path>`, `--state <path>`.
+
+### Usage endpoint notes
+
+- URL: `GET https://opencode.ai/inference/go/v1/usage`, header `Authorization: Bearer <apiKey>`.
+- The script reads each provider's key from `provider_config.json` (`providerRules[].config.access.apiKey`) at runtime. It **never prints or logs the key** — do not echo provider config contents or pass keys on a command line.
+- Cloudflare blocks Python's default urllib User-Agent (HTTP 403 `error 1010`); the script sets its own `User-Agent`. Anything else calling the endpoint (curl is fine) needs a non-default UA.
+- All paid models share one allowance per account; a `rate-limited` window means switch to another slot (another account) or wait for `resetsAt`.
 
 ## Verifying which provider actually ran
 
