@@ -13,7 +13,7 @@ The helper script is `scripts/opencode_go_pool.py` next to this file. Run it wit
 python3 -I "<this skill directory>/scripts/opencode_go_pool.py" <command>
 ```
 
-State (slots, cursors, per-model thought level) lives outside the skill, in `~/.zcode/cli/opencode-go-pool/state.json`. Override with `--state <path>` if needed.
+State (slots, cursors, per-model thought level) lives outside the skill, in `~/.zcode/cli/opencode-go-pool/state.json`. Override with `--state <path>` if needed. Every command holds a lock next to that file while it runs, so sessions using the pool at the same time don't overwrite each other's picks. If another command still holds the lock after 30 seconds, the command goes on without it and says so.
 
 ## Pick and spawn
 
@@ -29,7 +29,7 @@ State (slots, cursors, per-model thought level) lives outside the skill, in `~/.
    ```
    - `N` picks, or `each` for one per account that isn't rate-limited. With no `--model`, `next` uses `deepseek-v4.1-flash` (or the only synced model).
    - Prints `profile<TAB>providerId<TAB>modelId<TAB>providerName<TAB>usage` per pick. `usage` is the percent used in the rolling/weekly/monthly windows, `usage unknown`, or `round-robin`. Warnings about skipped or low accounts go to stderr — relay them.
-   - If every account is rate-limited, `next` fails and prints when each one resets: wait, or tell the user.
+   - If every account is rate-limited, `next` fails and prints when each one has allowance again: wait, or tell the user.
 4. Spawn one `Agent` tool call per line, **all in a single message** so they run concurrently, with `subagent_type` = the profile name. Never pass a model — the profile pins it.
 5. Report each subagent's answer plus the provider it ran on (the `providerId` column).
 
@@ -54,11 +54,11 @@ Run sync when the user enabled or disabled a model or an OpenCode Go account, or
 python3 -I "<this skill directory>/scripts/opencode_go_pool.py" sync
 ```
 
-- Plain `sync` covers **every model enabled on any OpenCode Go provider**: new models get profiles, models disabled everywhere lose them, stale profiles are removed. `sync --model <model>` touches only that model.
-- Source of truth: `~/.zcode/v2/provider_config.json` → `config.providerConfigRules.providerRules`. A provider is an OpenCode Go account when `enabled !== false` and its id/name/template contains `opencode-go` / `opencode go`. A model is enabled when it is in the provider's `personalModelIds` or has a model rule with `enabled: true`.
+- Plain `sync` covers **every model enabled on any OpenCode Go provider**: new models get profiles, models disabled everywhere lose them, stale profiles are removed. `sync --model <model>` touches only that model: it writes or removes that model's profiles and leaves every other model's alone.
+- Source of truth: `~/.zcode/v2/provider_config.json` → `config.providerConfigRules.providerRules`. A provider is an OpenCode Go account when `enabled !== false` and its id/name/template contains `opencode-go` / `opencode go`. A model is enabled when it is in the provider's `personalModelIds` or has a model rule with `enabled: true` (a rule with `enabled: false` wins).
 - A model that no enabled provider offers is refused: `sync --model X` fails, lists the enabled models and changes nothing. Ask the user to enable it in Settings → Providers first.
-- The thought level is per model and defaults to the model's own default. `sync --model <model> --thought-level high` sets it for that model (`none` removes it); a plain `sync` never changes it.
-- Profiles carry the marker `managed-by: opencode-go-pool`. A file the tool didn't write is never replaced, and a provider keeps its slot number even after leaving and coming back.
+- Every profile carries a thought level, because ZCode refuses to start a subagent without one (`No reasoning level selected`). The level is per model: `sync --model <model> --thought-level <level>` sets it and it is remembered. A model without a setting falls back to a built-in default (`high` for `deepseek-v4.1-flash`, `enabled` for `muse-ember-1.1-free`); any other model gets no profiles and `sync` prints how to set one. ZCode's model list shows a model's valid levels — for `deepseek-v4.1-flash` that is `disabled` / `low` / `high` / `max`, for `muse-ember-1.1-free` it is `disabled` / `enabled`. `none` returns a model to its built-in default (a model without one gets no profiles until a level is set).
+- Profiles carry the marker `managed-by: opencode-go-pool`. A file the tool didn't write is never replaced, and a provider keeps its slot number even after leaving and coming back. With nothing enabled, a plain `sync` removes the managed profiles but keeps slot numbers and thought levels.
 
 ### Timing rule
 
@@ -69,10 +69,10 @@ Agent profiles are snapshotted at the **start of a turn**. If `sync` just create
 
 ## Commands
 
-- `sync [--model <model>] [--thought-level high|none]` — (re)build profiles for every enabled model, or for just `--model`; update state.
+- `sync [--model <model>] [--thought-level <level>|none]` — (re)build profiles for every enabled model, or for just `--model`; update state.
 - `status` — show every model's profiles, thought level and round-robin cursor.
 - `next <N|each> [--model <model>] [--by usage|rr] [--reserve <percent>] [--refresh]` — pick profiles for one model, most allowance left first.
-- `usage [--json]` — query OpenCode Go's usage endpoint for each account's API key: `rolling`, `weekly`, `monthly` with `percent` **used** (0–100), `status` (`ok` or `rate-limited`) and `resetsAt` (ISO 8601). Use it when the user asks which account has headroom or how much quota is left.
+- `usage [--json]` — for every OpenCode Go provider in the provider config, query OpenCode Go's usage endpoint with its API key: `rolling`, `weekly`, `monthly` with `percent` **used** (0–100), `status` (`ok` or `rate-limited`) and `resetsAt` (ISO 8601). Use it when the user asks which account has headroom or how much quota is left.
 
 Global options: `--provider-config <path>`, `--agents-dir <path>`, `--state <path>`.
 

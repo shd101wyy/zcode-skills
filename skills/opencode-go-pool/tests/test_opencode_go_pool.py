@@ -12,6 +12,7 @@ import importlib.util
 import io
 import itertools
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -157,9 +158,12 @@ class PoolTestCase(unittest.TestCase):
             status, body = reply
             if status == 200 and isinstance(body, dict):
                 body = json.loads(json.dumps(body))
-                meter = body["usage"]["monthly"]
-                if meter["resetsAt"] == DEFAULT_RESET and not same_account:
-                    meter["resetsAt"] = RESETS[key]
+                try:
+                    meter = body["usage"]["monthly"]
+                    if meter["resetsAt"] == DEFAULT_RESET and not same_account:
+                        meter["resetsAt"] = RESETS[key]
+                except (KeyError, TypeError):
+                    pass  # a deliberately malformed response
             FAKE[key] = (status, body)
 
     def next(self, env, *args):
@@ -190,16 +194,15 @@ class SyncTests(PoolTestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(env.profiles(), sorted(["deepseek-flash.md", P1 + ".md", P2 + ".md", M1 + ".md", M2 + ".md"]))
         state = json.loads(env.state.read_text())
-        self.assertEqual(state["version"], 2)
+        self.assertEqual(state["version"], 3)
         self.assertEqual(state["slotOf"], {"opencode-go-a": 1, "opencode-go-b": 2})
-        self.assertEqual(state["models"][DS]["thoughtLevel"], "high")
+        self.assertEqual(state["levels"], {DS: "high"})  # the old top-level thoughtLevel, now a per-model setting
         self.assertEqual(state["models"][DS]["cursor"], 1)
-        self.assertIsNone(state["models"][MUSE]["thoughtLevel"])
         self.assertIn("removed stale: oc-go-1, oc-go-2", out)
         self.assertEqual((env.agents / "deepseek-flash.md").read_text(), "hand-made\n")
         muse = (env.agents / (M1 + ".md")).read_text()
         self.assertIn(f"model: opencode-go-a/{MUSE}", muse)
-        self.assertNotIn("thoughtLevel", muse)
+        self.assertIn("thoughtLevel: enabled", muse)  # the built-in default for a model without a setting
         self.assertIn("thoughtLevel: high", (env.agents / (P1 + ".md")).read_text())
 
     def test_oldest_state_format_migrates(self):
@@ -233,6 +236,26 @@ class SyncTests(PoolTestCase):
         self.assertEqual(env.profiles(), sorted([P1 + ".md", P2 + ".md", M1 + ".md", M2 + ".md"]))
         self.assertIn("unchanged: deepseek-v4.1-flash", out)
 
+    def test_model_sync_leaves_other_models_profiles_alone_when_state_was_lost(self):
+        env = self.synced()
+        before = {name: (env.agents / name).read_text() for name in env.profiles()}
+        env.state.unlink()
+        env.write_config([B, A])  # and the provider order changed since
+        rc, out, err = env.run("sync", "--model", MUSE, "--thought-level", "enabled")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("removed stale", out)
+        self.assertEqual({name: (env.agents / name).read_text() for name in env.profiles()}, before)
+
+    def test_slot_numbers_survive_a_lost_state_file(self):
+        env = self.synced()
+        before = {name: (env.agents / name).read_text() for name in env.profiles()}
+        env.state.unlink()
+        env.write_config([B, A])  # numbering by config order alone would now swap 1 and 2
+        rc, out, err = env.run("sync")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual({name: (env.agents / name).read_text() for name in env.profiles()}, before)
+        self.assertEqual(json.loads(env.state.read_text())["slotOf"], {"opencode-go-a": 1, "opencode-go-b": 2})
+
     def test_model_disabled_everywhere_is_retired(self):
         env = self.synced()
         env.write_config([A0, B0])
@@ -260,38 +283,72 @@ class SyncTests(PoolTestCase):
         rc, out, err = env.run("status")
         self.assertEqual(rc, 0, err)
         self.assertEqual(out.splitlines(), [
-            f"model {DS}  thought level: model default  pool: 2",
+            f"model {DS}  thought level: high  pool: 2",
             f"* {P1}: opencode-go-a (A)",
             f"  {P2}: opencode-go-b (B)",
-            f"model {MUSE}  thought level: model default  pool: 2",
+            f"model {MUSE}  thought level: enabled  pool: 2",
             f"* {M1}: opencode-go-a (A)",
             f"  {M2}: opencode-go-b (B)",
         ])
 
 
 class ThoughtLevelTests(PoolTestCase):
+    # ZCode refuses to start a subagent whose profile has no thoughtLevel, so every
+    # written profile carries one: an explicit --thought-level, else the remembered
+    # setting, else the built-in default for the model.
     def migrated(self):
         files = {"oc-go-1.md": MANAGED, "oc-go-2.md": MANAGED}
         return self.synced(state=LEGACY_STATE, files=files)
 
     def test_is_set_for_one_model_only(self):
         env = self.migrated()
-        rc, out, err = env.run("sync", "--model", MUSE, "--thought-level", "high")
+        rc, out, err = env.run("sync", "--model", MUSE, "--thought-level", "max")
         self.assertEqual(rc, 0, err)
-        self.assertIn("thoughtLevel: high", (env.agents / (M1 + ".md")).read_text())
+        self.assertIn("thoughtLevel: max", (env.agents / (M1 + ".md")).read_text())
         self.assertIn("unchanged: deepseek-v4.1-flash", out)
-
-    def test_none_clears_it_and_plain_sync_remembers(self):
-        env = self.migrated()
-        env.run("sync", "--model", MUSE, "--thought-level", "high")
-        env.run("sync", "--model", MUSE, "--thought-level", "none")
-        env.run("sync")
-        self.assertNotIn("thoughtLevel", (env.agents / (M1 + ".md")).read_text())
+        env.run("sync")  # a plain sync keeps it
+        self.assertIn("thoughtLevel: max", (env.agents / (M1 + ".md")).read_text())
         self.assertIn("thoughtLevel: high", (env.agents / (P1 + ".md")).read_text())
+
+    def test_none_returns_to_the_built_in_default(self):
+        env = self.migrated()
+        env.run("sync", "--model", MUSE, "--thought-level", "max")
+        rc, out, err = env.run("sync", "--model", MUSE, "--thought-level", "none")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("thoughtLevel: enabled", (env.agents / (M1 + ".md")).read_text())
+        self.assertNotIn(MUSE, json.loads(env.state.read_text())["levels"])
+
+    def test_blank_level_is_refused_and_none_tolerates_surrounding_space(self):
+        env = self.migrated()
+        env.run("sync", "--model", MUSE, "--thought-level", "max")
+        self.assertRefused(env, "--thought-level needs a level", "sync", "--model", MUSE, "--thought-level", " \t ")
+        rc, out, err = env.run("sync", "--model", MUSE, "--thought-level", " none ")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("thoughtLevel: enabled", (env.agents / (M1 + ".md")).read_text())
+        self.assertNotIn(MUSE, json.loads(env.state.read_text())["levels"])
 
     def test_needs_a_model(self):
         env = self.migrated()
         self.assertRefused(env, "pass --model", "sync", "--thought-level", "high")
+
+    def test_model_without_a_level_gets_no_profiles_until_one_is_set(self):
+        env = self.env([("opencode-go-a", "A", ["mystery-7"], ["mystery-7"], [], "k")])
+        rc, out, err = env.run("sync")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(env.profiles(), [])
+        self.assertIn("skipped: mystery-7 has no thought level", out)
+        self.assertIn("sync --model mystery-7 --thought-level <level>", out)
+        rc, out, err = env.run("sync", "--model", "mystery-7", "--thought-level", "max")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(env.profiles(), ["oc-go-mystery-7-1.md"])
+        self.assertIn("thoughtLevel: max", (env.agents / "oc-go-mystery-7-1.md").read_text())
+
+    def test_every_written_profile_carries_a_level(self):
+        env = self.synced()
+        for name in env.profiles():
+            with self.subTest(profile=name):
+                frontmatter = (env.agents / name).read_text().split("---")[1]
+                self.assertRegex(frontmatter, r"(?m)^thoughtLevel: \S+")
 
 
 class RankingTests(PoolTestCase):
@@ -367,6 +424,18 @@ class RankingTests(PoolTestCase):
         self.assertEqual(rc, 1)
         self.assertIn(f"every account offering {DS} is rate-limited", err)
         self.assertIn("resets:", err)
+
+    def test_reset_time_named_is_the_one_that_frees_the_account(self):
+        env = self.synced()
+        self.set_usage(a=(200, payload(5, 5, 100)), b=(200, payload(50, 20, 10)))  # only A's month is spent
+        picked, out, err = self.next(env, "1")
+        self.assertEqual(picked, [P2])
+        self.assertIn(f"{P1}: skipped, rate-limited (resets at {RESETS['key-a']})", err)
+        env = self.synced()
+        self.set_usage(a=(200, payload(5, 5, 100)), b=(200, payload(5, 5, 100)))
+        rc, out, err = env.run("next", "1")
+        self.assertEqual(rc, 1)
+        self.assertIn(f"(resets: {P1} at {RESETS['key-a']}, {P2} at {RESETS['key-b']})", err)
 
     def test_equal_usage_alternates(self):
         env = self.synced()
@@ -510,6 +579,14 @@ class UsageCommandTests(PoolTestCase):
         self.assertEqual(rc, 0, err)
         self.assertIn("opencode-go-a (opencode-go-a)", out)
 
+    def test_lists_only_providers_that_are_still_configured(self):
+        env = self.synced()
+        env.write_config([B])  # A was removed from ZCode, but keeps its slot number in the state
+        rc, out, err = env.run("usage")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([line for line in out.splitlines() if "opencode-go-" in line],
+                         ["slot 2  opencode-go-b (B)"])
+
 
 class SafetyTests(PoolTestCase):
     def test_refuses_to_overwrite_a_profile_it_does_not_manage(self):
@@ -538,8 +615,9 @@ class SafetyTests(PoolTestCase):
         self.assertRefused(env, "same profile name", "sync")
 
     def test_unusual_model_ids_are_slugified(self):
-        env = self.env([("opencode-go-a", "A", ["Vendor/Model:X"], ["Vendor/Model:X"], [], "k")])
-        rc, out, err = env.run("sync")
+        model = "Vendor/Model:X"
+        env = self.env([("opencode-go-a", "A", [model], [model], [], "k")])
+        rc, out, err = env.run("sync", "--model", model, "--thought-level", "enabled")
         self.assertEqual(rc, 0, err)
         self.assertEqual(env.profiles(), ["oc-go-vendor-model-x-1.md"])
 
@@ -547,6 +625,236 @@ class SafetyTests(PoolTestCase):
         other = ("other-provider", "Other", [DS], [DS], [], "k", "other-template")
         env = self.synced([other, ("opencode-go-a", "A", [], [], [], "k")])
         self.assertEqual(env.profiles(), [])
+
+
+class ConcurrencyTests(PoolTestCase):
+    # Each subprocess replaces the usage call with one that takes 0.4 s, so every process
+    # is inside its load -> save window at the same time. Racing without the state lock,
+    # they all read the same state and all pick the same account; with it they take turns.
+    SLOW_NEXT = """
+import importlib.util, sys, time
+spec = importlib.util.spec_from_file_location("opencode_go_pool", sys.argv[1])
+pool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pool)
+
+def slow_fetch(key, timeout=15):
+    time.sleep(0.4)
+    meter = {"status": "ok", "percent": 50, "resetsAt": "2030-01-01T00:00:00.000Z"}
+    return 200, {"usage": {"rolling": meter, "weekly": meter, "monthly": meter}}
+
+pool.fetch_usage = slow_fetch
+sys.exit(pool.main(sys.argv[2:]))
+"""
+
+    def test_parallel_next_calls_do_not_lose_each_others_picks(self):
+        env = self.synced()
+        command = [sys.executable, "-c", self.SLOW_NEXT, str(SCRIPT), "--provider-config", str(env.config),
+                   "--agents-dir", str(env.agents), "--state", str(env.state), "next", "1", "--model", DS]
+        procs = [subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                 for _ in range(6)]
+        outputs = [proc.communicate()[0] for proc in procs]
+        got = sorted(line.split("\t")[0] for out in outputs for line in out.splitlines())
+        self.assertEqual(got, sorted([P1] * 3 + [P2] * 3))
+
+
+class StateRobustnessTests(PoolTestCase):
+    OLDEST = {"slots": [{"providerId": "opencode-go-a", "profile": "oc-go-1"},
+                        {"providerId": "opencode-go-b", "profile": "oc-go-2"}], "cursor": 0}
+
+    def test_status_reads_the_oldest_state_format(self):
+        rc, out, err = self.env(state=self.OLDEST).run("status")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.splitlines()[1:], ["* oc-go-1: opencode-go-a (opencode-go-a)",
+                                                "  oc-go-2: opencode-go-b (opencode-go-b)"])
+
+    def test_bad_numbers_and_records_are_dropped_not_fatal(self):
+        raw = {"cursor": "abc", "picked": {"opencode-go-a": "x"}, "slotOf": {"opencode-go-a": "1"},
+               "slots": [{"providerId": "opencode-go-a", "profile": "oc-go-1", "slot": "abc"}, {}, "junk",
+                         {"profile": "oc-go-2"}]}
+        rc, out, err = self.env(state=raw).run("status")
+        self.assertEqual(rc, 0, err)
+        env = self.env(state=raw)
+        rc, out, err = env.run("sync")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(env.state.read_text())["slotOf"], {"opencode-go-a": 1, "opencode-go-b": 2})
+
+    def test_oldest_state_keeps_its_thought_level_when_it_has_no_slots(self):
+        raw = {"version": 1, "slots": [], "modelId": DS, "thoughtLevel": "max"}
+        env = self.env((A0,), state=raw)
+        rc, out, err = env.run("sync")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(env.state.read_text())["levels"], {DS: "max"})
+        self.assertIn("thoughtLevel: max", (env.agents / (P1 + ".md")).read_text())
+
+    def test_huge_or_non_finite_numbers_and_negative_slots_are_dropped_not_fatal(self):
+        raw = {"slotOf": {"opencode-go-a": 10 ** 400}, "models": {DS: {"slots": [
+            {"providerId": "opencode-go-a", "profile": P1, "slot": float("nan")},
+            {"providerId": "opencode-go-b", "profile": P2, "slot": -2}]}}}
+        env = self.env(state=raw)
+        rc, out, err = env.run("status")
+        self.assertEqual(rc, 0, err)
+        self.assertIn(f"* {P1}: opencode-go-a (opencode-go-a)", out)
+        rc, out, err = env.run("sync")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(env.state.read_text())["slotOf"], {"opencode-go-a": 1, "opencode-go-b": 2})
+
+    def test_unreadable_state_file_is_a_clean_error(self):
+        env = self.env()
+        env.state.write_text("{not json")
+        rc, out, err = env.run("status")
+        self.assertEqual(rc, 1)
+        self.assertIn("cannot read", err)
+
+    def test_nothing_enabled_removes_the_profiles_but_keeps_settings(self):
+        env = self.synced()
+        env.run("sync", "--model", DS, "--thought-level", "max")
+        env.write_config([])  # no OpenCode Go provider at all
+        rc, out, err = env.run("sync")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(env.profiles(), [])
+        self.assertIn("managed profiles were removed", out)
+        state = json.loads(env.state.read_text())
+        self.assertEqual(state["levels"], {DS: "max"})
+        self.assertEqual(state["slotOf"], {"opencode-go-a": 1, "opencode-go-b": 2})
+        env.write_config([A, B])
+        env.run("sync")
+        self.assertEqual(env.profiles(), sorted([P1 + ".md", P2 + ".md", M1 + ".md", M2 + ".md"]))
+        self.assertIn("thoughtLevel: max", (env.agents / (P1 + ".md")).read_text())
+
+
+class ConfigRobustnessTests(PoolTestCase):
+    def test_malformed_config_shapes_are_clean_errors(self):
+        for bad in ([], {"config": []}, {"config": {"providerConfigRules": []}},
+                    {"config": {"providerConfigRules": {"providerRules": {}}}},
+                    {"config": {"providerConfigRules": {"providerRules": ["x"]}}},
+                    {"config": {"modelConfigRules": {"providerModelRules": "x"}}}):
+            with self.subTest(config=bad):
+                env = self.env()
+                env.config.write_text(json.dumps(bad))
+                for command in ("sync", "usage"):
+                    rc, out, err = env.run(command)
+                    self.assertEqual(rc, 1, f"{command}: {out}")
+                    self.assertIn("provider config", err)
+
+    def test_personal_model_ids_given_as_a_string_do_not_become_single_character_models(self):
+        env = self.env()
+        config = json.loads(env.config.read_text())
+        config["config"]["providerConfigRules"]["providerRules"][0]["config"]["personalModelIds"] = DS
+        env.config.write_text(json.dumps(config))
+        self.assertEqual(pool.discover_providers(env.config)[0]["models"], [])
+
+    def test_a_model_rule_with_enabled_false_wins_over_the_enabled_list(self):
+        provider = ("opencode-go-a", "A", [DS], [DS], [DS], "k")  # listed as personal, but ruled off
+        env = self.env([provider])
+        self.assertRefused(env, "enabled models: none", "sync", "--model", DS)
+
+    def test_a_model_rule_with_enabled_false_wins_whatever_the_rule_order(self):
+        env = self.env()
+        config = json.loads(env.config.read_text())
+        rules = [{"providerId": "opencode-go-a", "modelId": DS, "config": {"enabled": on}} for on in (False, True)]
+        for order in (rules, rules[::-1]):
+            config["config"]["modelConfigRules"]["providerModelRules"] = order
+            env.config.write_text(json.dumps(config))
+            self.assertEqual(pool.discover_providers(env.config)[0]["models"], [MUSE])
+
+    def test_duplicate_provider_ids_do_not_drift_slot_numbers(self):
+        env = self.synced([A, A])
+        self.assertEqual(env.profiles(), sorted([P1 + ".md", M1 + ".md"]))
+        env.run("sync")
+        self.assertEqual(env.profiles(), sorted([P1 + ".md", M1 + ".md"]))
+        self.assertEqual(json.loads(env.state.read_text())["slotOf"], {"opencode-go-a": 1})
+
+    def test_key_lookup_and_discovery_agree_on_which_providers_are_opencode_go(self):
+        custom = ("custom-pid", "opencode-go", [DS], [DS], [], "secret-key", "other-template")
+        env = self.env([custom])
+        self.assertEqual([p["providerId"] for p in pool.discover_providers(env.config)], ["custom-pid"])
+        self.assertEqual(list(pool.provider_api_keys(env.config)), ["custom-pid"])
+
+
+class ProfileHardeningTests(PoolTestCase):
+    def test_invalid_utf8_in_a_managed_profile_is_rewritten_not_fatal(self):
+        env = self.synced()
+        (env.agents / (P2 + ".md")).write_bytes(MANAGED.encode() + b"\xff\xfe")
+        env.write_config([B])  # and provider A's profiles become stale in the same sync
+        rc, out, err = env.run("sync")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(env.profiles(), sorted([P2 + ".md", M2 + ".md"]))
+        self.assertIn("thoughtLevel: high", (env.agents / (P2 + ".md")).read_text())
+        self.assertIn(f"removed stale: {P1}", out)
+
+    def test_newlines_cannot_inject_frontmatter_keys(self):
+        model = "line1\nthoughtLevel: low"
+        env = self.env([("opencode-go-a", "A", [model], [model], [], "k")])
+        rc, out, err = env.run("sync", "--model", model, "--thought-level", "high\nmodel: evil")
+        self.assertEqual(rc, 0, err)
+        text = (env.agents / "oc-go-line1-thoughtlevel-low-1.md").read_text()
+        self.assertEqual([line for line in text.splitlines() if line.startswith("thoughtLevel:")],
+                         ["thoughtLevel: high model: evil"])
+        self.assertEqual([line for line in text.splitlines() if line.startswith("model:")],
+                         ["model: opencode-go-a/line1 thoughtLevel: low"])
+
+    def test_backslash_in_a_provider_name_is_escaped_in_the_description(self):
+        env = self.env([("opencode-go-a", "Back\\slash", [DS], [DS], [], "k")])
+        rc, out, err = env.run("sync", "--model", DS)
+        self.assertEqual(rc, 0, err)
+        self.assertIn('description: "OpenCode Go pool: deepseek-v4.1-flash on Back\\\\slash (opencode-go-a), slot 1."',
+                      (env.agents / (P1 + ".md")).read_text())
+
+
+class UsageRobustnessTests(PoolTestCase):
+    def test_malformed_usage_response_counts_as_unknown_usage(self):
+        env = self.synced()
+        self.set_usage(a=(200, {"usage": []}), b=(200, payload(50, 20, 10)))
+        picked, out, err = self.next(env, "2")
+        self.assertEqual(picked, [P2, P1])
+        self.assertIn(f"{P1}: usage unknown (malformed usage response", err)
+        rc, out, err = env.run("usage")
+        self.assertIn("error: malformed usage response", out)
+
+    def test_a_window_without_a_percent_ranks_as_unknown_and_prints_a_question_mark(self):
+        env = self.synced()
+        blank = {"status": "ok"}
+        self.set_usage(a=(200, {"usage": {"rolling": blank, "weekly": blank, "monthly": blank}}),
+                       b=(200, payload(50, 20, 10)))
+        picked, out, err = self.next(env, "2")
+        self.assertEqual(picked, [P2, P1])
+        self.assertIn("r=? w=? m=?", out)
+        rc, out, err = env.run("usage")
+        self.assertIn("rolling     ? used", out)
+
+    def test_damaged_cache_entries_are_dropped(self):
+        env = self.synced()
+        self.set_usage(a=(200, payload(1, 31, 29)), b=(200, payload(50, 20, 10)))
+        self.next(env, "1")
+
+        def check_refetched(mutate):
+            state = json.loads(env.state.read_text())
+            for entry in state["usageCache"].values():
+                mutate(entry)
+            env.state.write_text(json.dumps(state))
+            CALLS.clear()
+            self.next(env, "1")
+            self.assertEqual(sorted(CALLS), ["key-a", "key-b"], "a damaged entry must be fetched again")
+
+        check_refetched(lambda entry: entry.update(ts="abc"))
+        # A timestamp from the future would never expire by itself.
+        check_refetched(lambda entry: entry.update(ts=entry["ts"] + 3600))
+        check_refetched(lambda entry: entry["windows"].pop("weekly"))
+        check_refetched(lambda entry: entry["windows"].update(rolling="not a window"))
+        # The reset time is compared and hashed, so it has to be text.
+        check_refetched(lambda entry: entry["windows"]["rolling"].update(resetsAt=123))
+        check_refetched(lambda entry: entry["windows"]["weekly"].update(status=["ok"]))
+
+    def test_rate_limited_error_keeps_what_was_fetched(self):
+        env = self.synced()
+        self.set_usage(a=(200, payload(100, 5, 5)), b=(200, payload(5, 5, 100)))
+        rc, out, err = env.run("next", "1")
+        self.assertEqual(rc, 1)
+        self.assertIn("every account offering", err)
+        rc, out, err = env.run("next", "1")
+        self.assertEqual(rc, 1)
+        self.assertEqual(sorted(CALLS), ["key-a", "key-b"], "the retry must not query the endpoint again")
+        self.assertEqual(json.loads(env.state.read_text())["picked"], {})
 
 
 if __name__ == "__main__":

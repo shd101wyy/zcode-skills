@@ -131,7 +131,7 @@ Build or refresh the profiles after enabling or disabling a model or an OpenCode
 python3 -I <skill-dir>/scripts/opencode_go_pool.py sync
 ```
 
-This discovers every model that is enabled on at least one OpenCode Go provider and writes one user-scope agent profile per provider that offers it. A model counts as enabled when it is in the provider's `personalModelIds` or has a model rule with `enabled: true`:
+This discovers every model that is enabled on at least one OpenCode Go provider and writes one user-scope agent profile per provider that offers it. A model counts as enabled when it is in the provider's `personalModelIds` or has a model rule with `enabled: true` (a rule with `enabled: false` wins):
 
 | Profile | Provider / model |
 |---|---|
@@ -144,7 +144,7 @@ The profile's frontmatter pins the provider/model (`model: <providerId>/<model>`
 
 Profiles, the per-model thought level and the round-robin cursor are persisted in `~/.zcode/cli/opencode-go-pool/state.json` (outside the skill directory).
 
-To use another model, enable it for each OpenCode Go provider in **Settings → Providers** and run `sync` (or `sync --model <model>` for just that model). If no enabled provider offers it, `sync --model` fails, lists the enabled models and leaves everything unchanged. The thought level is per model and defaults to the model's own default: `sync --model <model> --thought-level high` sets it for that model (`none` removes it). Slot numbers belong to the provider, so `-1` is the same account in every model.
+To use another model, enable it for each OpenCode Go provider in **Settings → Providers** and run `sync` (or `sync --model <model>` for just that model). If no enabled provider offers it, `sync --model` fails, lists the enabled models and leaves everything unchanged. Every profile carries a thought level, because ZCode refuses to start a subagent without one. The level is per model: `sync --model <model> --thought-level <level>` sets it and it is remembered; a model without a setting uses a built-in default (`high` for `deepseek-v4.1-flash`, `enabled` for `muse-ember-1.1-free`), and any other model gets no profiles until you set one — `sync` prints how. ZCode's model list shows a model's valid levels — for `deepseek-v4.1-flash` that is `disabled` / `low` / `high` / `max`, for `muse-ember-1.1-free` it is `disabled` / `enabled`; `none` returns a model to its built-in default (a model without one gets no profiles until a level is set). Slot numbers belong to the provider, so `-1` is the same account in every model. If nothing is enabled, a plain `sync` removes the managed profiles but keeps slot numbers and thought levels.
 
 Useful script options:
 
@@ -160,7 +160,7 @@ python3 -I <skill-dir>/scripts/opencode_go_pool.py sync --model deepseek-v4.1-fl
 python3 -I <skill-dir>/scripts/opencode_go_pool.py --provider-config <path> --agents-dir <path> --state <path> ...
 ```
 
-`usage` prints each OpenCode Go account's limits from `https://opencode.ai/inference/go/v1/usage` (keyed by the API key already in `provider_config.json`; the key is never printed):
+`usage` prints the limits of every OpenCode Go provider in `provider_config.json`, from `https://opencode.ai/inference/go/v1/usage` (asked with each provider's own API key, which is never printed):
 
 ```
 slot 1  opencode-go-responses (OpenCode Go (Responses))
@@ -173,7 +173,7 @@ slot 1  opencode-go-responses (OpenCode Go (Responses))
 
 `next` ranks accounts with these numbers. Rate-limited accounts are never picked. Among the rest, the account with the most left in its tightest window goes first (ties: most monthly left, then weekly), so no window is run into the ground while another account has room. An account with less than 5% left in any window (`--reserve`) is only used when nothing healthier exists, and an account whose usage can't be read (for example a rejected key) comes between the two. If no usage can be read at all, `next` falls back to rotating by least-recently-used; `--by rr` is always plain round-robin.
 
-Usage is requested at most once per account per minute. `next` and `usage` share that cache in `state.json`, failures included, so a rejected key is not re-queried on every call; `--refresh` forces a request. OpenCode documents no rate limit for the endpoint itself. A `401` means the key is invalid and a `403` that Go doesn't cover it — such an account ranks as *usage unknown*. Providers that report the same billing-cycle reset are most likely one account, whose keys share a single allowance; `next` and `usage` print a warning then.
+Usage is requested at most once per account per minute. `next` and `usage` share that cache in `state.json`, failures included, so a rejected key is not re-queried on every call; `--refresh` forces a request. OpenCode documents no rate limit for the endpoint itself. A `401` means the key is invalid and a `403` that Go doesn't cover it — such an account ranks as *usage unknown*. Providers that report the same billing-cycle reset are most likely one account, whose keys share a single allowance; `next` and `usage` print a warning then. Commands lock `state.json` while they run, so sessions using the pool at the same time can't overwrite each other's picks; a command that still can't get the lock after 30 seconds goes on without it and says so.
 
 **Timing rule:** ZCode snapshots agent profiles at the start of a turn. If `sync` created a *new* profile during the current turn, it becomes selectable from the next turn (send any message, e.g. "continue"), then spawn. Profiles that already existed are selectable immediately in a new session.
 

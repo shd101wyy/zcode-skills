@@ -13,10 +13,13 @@ specific OpenCode Go account.
 the accounts with the most allowance left across the rolling / weekly /
 monthly usage windows (`--by rr` is plain round-robin). `usage` shows each
 account's windows. Slots, cursors and settings live in
-~/.zcode/cli/opencode-go-pool/state.json.
+~/.zcode/cli/opencode-go-pool/state.json; every command holds a lock next
+to that file from load to save, so concurrent runs don't overwrite each other.
 """
 import argparse
+import contextlib
 import json
+import math
 import os
 import re
 import sys
@@ -27,6 +30,15 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+try:
+    import fcntl  # POSIX
+except ImportError:  # Windows
+    fcntl = None
+try:
+    import msvcrt  # Windows
+except ImportError:
+    msvcrt = None
+
 DEFAULT_MODEL = "deepseek-v4.1-flash"
 HOME = Path.home()
 DEFAULT_PROVIDER_CONFIG = HOME / ".zcode" / "v2" / "provider_config.json"
@@ -35,7 +47,18 @@ DEFAULT_STATE = HOME / ".zcode" / "cli" / "opencode-go-pool" / "state.json"
 
 PROFILE_PREFIX = "oc-go-"
 LEGACY_PROFILE_NAME_RE = re.compile(r"^oc-go-(\d+)$")  # single-model scheme, before per-model profiles
+PROFILE_ON_DISK_RE = re.compile(r"^" + re.escape(PROFILE_PREFIX) + r"(.+)-(\d+)$")  # a per-model profile's file name
 MANAGED_MARKER = "managed-by: opencode-go-pool"
+
+# ZCode refuses to start a subagent whose profile has no thoughtLevel ("No reasoning
+# level selected"), and the valid levels differ per model without being stored anywhere
+# this script can read (ZCode's model list shows them). A model therefore only gets
+# profiles once it has a level: one set with `sync --model X --thought-level L`, else
+# the built-in default below. Other models are skipped with a message.
+DEFAULT_THOUGHT_LEVELS = {
+    "deepseek-v4.1-flash": "high",
+    "muse-ember-1.1-free": "enabled",
+}
 
 USAGE_URL = "https://opencode.ai/inference/go/v1/usage"
 # Cloudflare rejects urllib's default User-Agent on this endpoint.
@@ -44,6 +67,7 @@ USAGE_WINDOWS = ("rolling", "weekly", "monthly")
 USAGE_CACHE_TTL = 60  # seconds an account's usage result (success or failure) is reused, whatever asks for it
 RATE_LIMIT_BACKOFF = 600  # seconds to hold a result after the endpoint answered HTTP 429
 DEFAULT_RESERVE = 5  # percent that must be left in every window to be a first-choice pick
+LOCK_TIMEOUT = 30  # seconds to wait for another sync / next / usage to release the state lock
 
 SYSTEM_PROMPT = """You are a general-purpose subagent running on the OpenCode Go provider pool.
 Complete the task assigned by the caller using the tools available to you.
@@ -57,6 +81,8 @@ def log(msg):
 def note(msg):
     print(msg, file=sys.stderr)
 
+
+# ------------------------------------------------------------------- helpers
 
 def load_json(path):
     try:
@@ -82,16 +108,98 @@ def atomic_write(path, text):
             pass
 
 
+def as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def as_list(value):
+    return value if isinstance(value, list) else []
+
+
+def to_number(value):
+    """value as a finite number when it is a number (bools excluded), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        value = float(value)
+    except OverflowError:  # an int too large for a float
+        return None
+    return value if math.isfinite(value) else None
+
+
+def clean_text(value):
+    """One line without double quotes: safe anywhere in a profile's frontmatter."""
+    return re.sub(r"[\r\n\t]+", " ", str(value)).replace('"', "'").strip()
+
+
+@contextlib.contextmanager
+def state_lock(state_path):
+    """Hold an exclusive lock next to the state file for the duration of a command.
+
+    Two `next` calls racing each other would both read the same cursor and pick the
+    same account, and whichever saved second would silently drop the other's picks
+    and cached usage. With the lock the second call sees the first one's result.
+    The OS releases the lock if a process dies; if it can't be taken within
+    LOCK_TIMEOUT seconds the command goes on without it.
+    """
+    path = Path(str(state_path) + ".lock")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(path, "a+b")
+    except OSError:
+        yield
+        return
+    with fh:
+        deadline = time.monotonic() + LOCK_TIMEOUT
+        while True:
+            try:
+                fh.seek(0)
+                if fcntl is not None:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    note(f"another process still holds {path.name} after {LOCK_TIMEOUT}s; continuing without the lock")
+                    break
+                time.sleep(0.05)
+        yield
+
+
 # ---------------------------------------------------------------- providers
+
+def config_object(config, obj, key, path, config_path):
+    """obj[key] as an object. A missing key means empty; a wrong type means a malformed config."""
+    value = obj.get(key)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise SystemExit(f"error: provider config is malformed ({path} is not an object): {config_path}")
+    return value
+
+
+def config_rules(config, obj, key, path, config_path):
+    """obj[key] as a list of objects, with the same missing-versus-malformed rule."""
+    value = obj.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(v, dict) for v in value):
+        raise SystemExit(f"error: provider config is malformed ({path} is not a list of objects): {config_path}")
+    return value
+
 
 def load_provider_config(config_path):
     config = load_json(config_path)
     if not isinstance(config, dict):
         raise SystemExit(f"error: provider config not found or invalid: {config_path}")
-    root = config.get("config") or {}
-    rules = (root.get("providerConfigRules") or {}).get("providerRules") or []
-    model_rules = (root.get("modelConfigRules") or {}).get("providerModelRules") or []
-    return rules, root.get("providerOrder") or [], model_rules
+    root = config_object(config, config, "config", "config", config_path)
+    provider_rules = config_rules(config, config_object(config, root, "providerConfigRules", "config.providerConfigRules", config_path),
+                                  "providerRules", "config.providerConfigRules.providerRules", config_path)
+    model_rules = config_rules(config, config_object(config, root, "modelConfigRules", "config.modelConfigRules", config_path),
+                               "providerModelRules", "config.modelConfigRules.providerModelRules", config_path)
+    order = [str(p) for p in as_list(root.get("providerOrder"))]
+    return provider_rules, order, model_rules
 
 
 def is_opencode_go(rule):
@@ -104,17 +212,20 @@ def is_opencode_go(rule):
 
 def enabled_models(pid, rule_cfg, model_rules):
     """Models switched on for a provider: personalModelIds plus model rules with
-    enabled=true, minus rules with enabled=false, in the provider's modelOrder."""
-    enabled = {str(m) for m in (rule_cfg.get("personalModelIds") or []) if m}
+    enabled=true, minus rules with enabled=false (those win, whatever their order),
+    in the provider's modelOrder."""
+    enabled = {str(m) for m in as_list(rule_cfg.get("personalModelIds")) if m}
+    off = set()
     for mr in model_rules:
         if mr.get("providerId") != pid or not mr.get("modelId"):
             continue
-        flag = (mr.get("config") or {}).get("enabled")
+        flag = as_dict(mr.get("config")).get("enabled")
         if flag is True:
             enabled.add(str(mr["modelId"]))
         elif flag is False:
-            enabled.discard(str(mr["modelId"]))
-    ordered = [str(m) for m in (rule_cfg.get("modelOrder") or []) if str(m) in enabled]
+            off.add(str(mr["modelId"]))
+    enabled -= off
+    ordered = [str(m) for m in as_list(rule_cfg.get("modelOrder")) if str(m) in enabled]
     return ordered + sorted(enabled - set(ordered))
 
 
@@ -129,17 +240,20 @@ def discover_providers(config_path):
             return len(order) + 1
 
     providers = []
+    seen = set()
     for rule in rules:
         if rule.get("enabled") is False or not is_opencode_go(rule):
             continue
         pid = str(rule.get("providerId") or "").strip()
-        if not pid:
+        if not pid or pid in seen:
+            # A duplicated id would take a new slot number on every sync.
             continue
+        seen.add(pid)
         providers.append({
             "providerId": pid,
             "providerName": str(rule.get("providerName") or pid),
             "templateId": str(rule.get("templateId") or ""),
-            "models": enabled_models(pid, rule.get("config") or {}, model_rules),
+            "models": enabled_models(pid, as_dict(rule.get("config")), model_rules),
         })
     providers.sort(key=lambda p: (order_pos(p["providerId"]), p["providerId"]))
     return providers
@@ -156,23 +270,20 @@ def enabled_model_list(providers):
 
 
 def provider_api_keys(config_path):
-    """Map enabled OpenCode Go provider id -> API key (never log the values)."""
-    config = load_json(config_path) or {}
-    root = config.get("config") or {}
-    rules = (root.get("providerConfigRules") or {}).get("providerRules") or []
+    """Map of enabled OpenCode Go provider id -> API key or None (never log the values).
+
+    Same provider test as discover_providers, first rule winning on a duplicate id, so
+    every provider that can have a profile is reported.
+    """
     keys = {}
-    for rule in rules:
-        if rule.get("enabled") is False:
+    for rule in load_provider_config(config_path)[0]:
+        if rule.get("enabled") is False or not is_opencode_go(rule):
             continue
         pid = str(rule.get("providerId") or "").strip()
-        name = str(rule.get("providerName") or "").lower()
-        template = str(rule.get("templateId") or "").lower()
-        if not pid or not ("opencode-go" in pid.lower() or "opencode-go" in template or "opencode go" in name):
+        if not pid or pid in keys:
             continue
-        access = (rule.get("config") or {}).get("access") or {}
-        key = access.get("apiKey")
-        if isinstance(key, str) and key.strip():
-            keys[pid] = key.strip()
+        key = as_dict(as_dict(rule.get("config")).get("access")).get("apiKey")
+        keys[pid] = key.strip() if isinstance(key, str) and key.strip() else None
     return keys
 
 
@@ -208,10 +319,6 @@ def profile_name(model, slot):
     return f"{PROFILE_PREFIX}{model_slug(model)}-{slot}"
 
 
-def clean_text(value):
-    return str(value).replace('"', "'").replace("\n", " ").strip()
-
-
 def is_managed(path):
     """True if path is an existing file carrying this tool's managed marker."""
     try:
@@ -220,80 +327,161 @@ def is_managed(path):
         return False
 
 
-def render_profile(slot, thought_level=None):
-    name = slot["profile"]
-    pid = slot["providerId"]
-    model = slot["modelId"]
-    desc = clean_text(
-        f"OpenCode Go pool: {model} on {slot['providerName']} ({pid}), slot {slot['slot']}."
-    )
-    lines = [
+def slots_on_disk(agents_dir):
+    """(providerId, slot) pairs read from the managed profiles in agents_dir.
+
+    state.json is the record of slot numbers; the profiles are the fallback for when
+    it was lost, so a provider keeps its number in every model.
+    """
+    found = []
+    directory = Path(agents_dir)
+    if not directory.is_dir():
+        return found
+    for path in sorted(directory.glob(f"{PROFILE_PREFIX}*.md")):
+        match = PROFILE_ON_DISK_RE.match(path.stem)
+        if not match or not is_managed(path):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        model_line = re.search(r"(?m)^model:\s*(\S+?)/", text)
+        if model_line:
+            found.append((model_line.group(1), int(match.group(2))))
+    return found
+
+
+def render_profile(slot, thought_level):
+    name = clean_text(slot["profile"])
+    pid = clean_text(slot["providerId"])
+    model = clean_text(slot["modelId"])
+    desc = clean_text(f"OpenCode Go pool: {model} on {slot['providerName']} ({pid}), slot {slot['slot']}.")
+    desc = desc.replace("\\", "\\\\")  # a double-quoted YAML string reads a lone backslash as an escape
+    return "\n".join([
         "---",
         f"name: {name}",
         f'description: "{desc}"',
         f"model: {pid}/{model}",
-    ]
-    if thought_level:
-        lines.append(f"thoughtLevel: {thought_level}")
-    lines += [
+        f"thoughtLevel: {clean_text(thought_level)}",
         'tools: "*"',
         f"# {MANAGED_MARKER}",
         "---",
         SYSTEM_PROMPT,
         "",
-    ]
-    return "\n".join(lines)
+    ])
 
 
 # --------------------------------------------------------------------- state
 
+def normalize_slot(record):
+    """A slot record as the commands expect it, or None if it isn't one."""
+    if not isinstance(record, dict):
+        return None
+    pid = str(record.get("providerId") or "").strip()
+    profile = str(record.get("profile") or "").strip()
+    if not pid or not profile:
+        return None
+    slot = to_number(record.get("slot"))
+    if slot is None or slot < 1 or slot != int(slot):
+        # Not a usable number: take it from the name, as written by the single-model
+        # versions (oc-go-<N>), else leave it unset.
+        m = LEGACY_PROFILE_NAME_RE.match(profile)
+        slot = int(m.group(1)) if m else None
+    return {
+        "providerId": pid,
+        "providerName": str(record.get("providerName") or pid),
+        "templateId": str(record.get("templateId") or ""),
+        "modelId": record.get("modelId") if isinstance(record.get("modelId"), str) else None,
+        "slot": int(slot) if slot is not None else None,
+        "profile": profile,
+    }
+
+
+def valid_windows(windows):
+    if not isinstance(windows, dict) or set(windows) != set(USAGE_WINDOWS):
+        return False
+    for w in windows.values():
+        if not isinstance(w, dict):
+            return False
+        pct = w.get("percent")
+        # resetsAt gets compared and hashed, status printed: both have to be text.
+        if pct is not None and to_number(pct) is None:
+            return False
+        if any(w.get(k) is not None and not isinstance(w.get(k), str) for k in ("status", "resetsAt")):
+            return False
+    return True
+
+
+def valid_cache_entry(entry):
+    if not isinstance(entry, dict) or to_number(entry.get("ts")) is None or to_number(entry.get("ttl")) is None:
+        return False
+    return valid_windows(entry["windows"]) if "windows" in entry else isinstance(entry.get("error"), str)
+
+
 def load_state(state_path):
-    state = load_json(Path(state_path))
-    if not isinstance(state, dict):
-        state = {}
-    if "models" not in state:
-        # State from the single-model versions: one pool, profiles named oc-go-<N>.
-        legacy = state.get("slots") if isinstance(state.get("slots"), list) else []
-        legacy = [s for s in legacy if isinstance(s, dict)]
-        models = {}
+    """The state file in the current format, whichever format it was written in.
+
+    version 1: one pool, profiles named oc-go-<N>, top-level modelId / thoughtLevel / cursor
+    version 2: models[model] = {thoughtLevel, cursor, slots}
+    version 3: models[model] = {cursor, slots} and levels[model] = thought level, so a
+               model's level survives it losing all of its providers
+    Badly shaped records are dropped rather than crashing the command that reads them.
+    """
+    raw = load_json(Path(state_path))
+    if not isinstance(raw, dict):
+        raw = {}
+
+    levels = {str(k): v for k, v in as_dict(raw.get("levels")).items() if isinstance(v, str) and v}
+    raw_models = as_dict(raw.get("models"))
+    if "models" not in raw:  # version 1
+        legacy = [normalize_slot(s) for s in as_list(raw.get("slots"))]
+        legacy = [s for s in legacy if s]
+        first = str(raw.get("modelId") or DEFAULT_MODEL)
+        level = raw.get("thoughtLevel")
+        if isinstance(level, str) and level:
+            levels.setdefault(first, level)  # kept even when the pool was empty
+        raw_models = {}
         if legacy:
-            models[str(state.get("modelId") or DEFAULT_MODEL)] = {
-                "thoughtLevel": state.get("thoughtLevel") or None,
-                "cursor": int(state.get("cursor") or 0) % len(legacy),
-                "slots": legacy,
-            }
-        state = {"slotOf": state.get("slotOf") or {}, "models": models}
+            raw_models[first] = {"cursor": raw.get("cursor"), "slots": legacy}
 
     models = {}
-    raw_models = state.get("models") if isinstance(state.get("models"), dict) else {}
     for model, entry in raw_models.items():
         if not isinstance(entry, dict):
             continue
-        slots = [s for s in (entry.get("slots") or []) if isinstance(s, dict)]
-        cursor = entry.get("cursor")
-        cursor = cursor if isinstance(cursor, int) and cursor >= 0 else 0
-        models[str(model)] = {
-            "thoughtLevel": entry.get("thoughtLevel") or None,
-            "cursor": cursor % len(slots) if slots else 0,
-            "slots": slots,
-        }
+        slots = [normalize_slot(s) for s in as_list(entry.get("slots"))]
+        slots = [s for s in slots if s]
+        cursor = to_number(entry.get("cursor"))
+        cursor = int(cursor) if cursor is not None and cursor >= 0 else 0
+        level = entry.get("thoughtLevel")  # version 2 kept the level with the pool
+        if isinstance(level, str) and level:
+            levels.setdefault(str(model), level)
+        models[str(model)] = {"cursor": cursor % len(slots) if slots else 0, "slots": slots}
 
-    slot_of = state.get("slotOf") if isinstance(state.get("slotOf"), dict) else {}
-    picked = state.get("picked") if isinstance(state.get("picked"), dict) else {}
-    cache = state.get("usageCache") if isinstance(state.get("usageCache"), dict) else {}
+    def numbered(mapping):
+        out = {}
+        for key, value in as_dict(mapping).items():
+            num = to_number(value)
+            if num is not None and num >= 0:
+                out[str(key)] = int(num)
+        return out
+
     return {
-        "version": 2,
-        "slotOf": {str(k): v for k, v in slot_of.items() if isinstance(v, int)},
-        "picked": {str(k): v for k, v in picked.items() if isinstance(v, int)},
-        "pickSeq": state.get("pickSeq") if isinstance(state.get("pickSeq"), int) else 0,
-        "usageCache": {str(k): v for k, v in cache.items()
-                       if isinstance(v, dict) and (isinstance(v.get("windows"), dict) or isinstance(v.get("error"), str))},
+        "version": 3,
+        "slotOf": numbered(raw.get("slotOf")),
+        "levels": levels,
+        "picked": numbered(raw.get("picked")),
+        "pickSeq": numbered({"n": raw.get("pickSeq")}).get("n", 0),
+        "usageCache": {str(k): v for k, v in as_dict(raw.get("usageCache")).items() if valid_cache_entry(v)},
         "models": models,
     }
 
 
 def save_state(state_path, state):
     atomic_write(Path(state_path), json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+
+
+def effective_level(state, model):
+    return state["levels"].get(model) or DEFAULT_THOUGHT_LEVELS.get(model)
 
 
 def default_model(state):
@@ -311,14 +499,20 @@ def default_model(state):
 # --------------------------------------------------------------------- usage
 
 def parse_windows(payload):
-    usage = payload.get("usage") or {}
+    """The three windows of a usage response, or None when it isn't shaped as expected."""
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        return None
     windows = {}
     for win in USAGE_WINDOWS:
-        w = usage.get(win) or {}
+        w = usage.get(win)
+        if not isinstance(w, dict):
+            return None
+        pct = w.get("percent")
         windows[win] = {
-            "status": w.get("status"),
-            "percent": w.get("percent"),
-            "resetsAt": w.get("resetsAt"),
+            "status": w.get("status") if isinstance(w.get("status"), str) else None,
+            "percent": pct if to_number(pct) is not None else None,
+            "resetsAt": w.get("resetsAt") if isinstance(w.get("resetsAt"), str) else None,
         }
     return windows
 
@@ -335,7 +529,9 @@ def fetch_usage_map(keys, provider_ids, cache, refresh):
     todo = []
     for pid in provider_ids:
         hit = cache.get(pid) or {}
-        fresh = (not refresh and now - float(hit.get("ts") or 0) < float(hit.get("ttl") or 0)
+        ts, ttl = to_number(hit.get("ts")), to_number(hit.get("ttl"))
+        # A timestamp from the future is a damaged entry, not a result that never expires.
+        fresh = (not refresh and ts is not None and ttl is not None and 0 <= now - ts < ttl
                  and ("windows" in hit or "error" in hit))
         if fresh:
             result[pid] = {"windows": hit["windows"]} if "windows" in hit else {"error": hit["error"]}
@@ -347,12 +543,13 @@ def fetch_usage_map(keys, provider_ids, cache, refresh):
         if not key:
             return pid, {"error": "no apiKey in provider config"}
         status, payload = fetch_usage(key)
-        if status != 200 or not isinstance(payload, dict):
-            res = {"error": str(payload)}
+        windows = parse_windows(payload) if isinstance(payload, dict) else None
+        if status != 200 or windows is None:
+            res = {"error": f"malformed usage response: {str(payload)[:200]}" if status == 200 else str(payload)}
             if status == 429:
                 res["ttl"] = RATE_LIMIT_BACKOFF
             return pid, res
-        return pid, {"windows": parse_windows(payload)}
+        return pid, {"windows": windows}
 
     if todo:
         with ThreadPoolExecutor(max_workers=min(4, len(todo))) as pool:
@@ -380,29 +577,35 @@ def usage_left(windows):
     """Percent left per window, or None when a window has no usable percent."""
     left = {}
     for win in USAGE_WINDOWS:
-        pct = (windows.get(win) or {}).get("percent")
-        if isinstance(pct, bool) or not isinstance(pct, (int, float)):
+        pct = to_number((windows.get(win) or {}).get("percent"))
+        if pct is None:
             return None
-        left[win] = 100.0 - float(pct)
+        left[win] = 100.0 - pct
     return left
 
 
+def window_spent(window):
+    pct = to_number(window.get("percent"))
+    return window.get("status") == "rate-limited" or (pct is not None and pct >= 100)
+
+
 def is_limited(windows):
-    for win in USAGE_WINDOWS:
-        w = windows.get(win) or {}
-        pct = w.get("percent")
-        if w.get("status") == "rate-limited" or (isinstance(pct, (int, float)) and pct >= 100):
-            return True
-    return False
+    return any(window_spent(windows.get(win) or {}) for win in USAGE_WINDOWS)
 
 
-def earliest_reset(windows):
-    times = [w.get("resetsAt") for w in windows.values() if w.get("resetsAt")]
-    return min(times) if times else "unknown"
+def freed_at(windows):
+    """When a rate-limited account has allowance again: the latest reset among its spent
+    windows. The earliest reset of all three would name a window that isn't the blocker."""
+    times = [w.get("resetsAt") for w in windows.values()
+             if isinstance(w, dict) and isinstance(w.get("resetsAt"), str) and window_spent(w)]
+    return max(times) if times else "unknown"
 
 
 def fmt_pct(value):
-    if isinstance(value, float) and value.is_integer():
+    value = to_number(value)
+    if value is None:
+        return "?"
+    if value.is_integer():
         value = int(value)
     return f"{value}%"
 
@@ -411,7 +614,7 @@ def rank_slots(slots, usage, picked, reserve):
     """Order accounts for picking. Returns [(tier, slot)], best first.
 
     tier 0: usage known and every window has at least `reserve` percent left
-    tier 1: usage unknown (no API key, or the usage endpoint failed)
+    tier 1: usage unknown (no API key, the usage request failed, or a window has no percent)
     tier 2: usage known but some window is nearly exhausted
     tier 3: rate-limited in some window; only reported, never picked
 
@@ -421,7 +624,7 @@ def rank_slots(slots, usage, picked, reserve):
     """
     def key(slot):
         pid = slot["providerId"]
-        tail = (picked.get(pid, 0), slot.get("slot", 0))
+        tail = (picked.get(pid, 0), slot.get("slot") or 0)
         windows = (usage.get(pid) or {}).get("windows")
         if not windows:
             return (1, 0.0, 0.0, 0.0) + tail
@@ -444,9 +647,13 @@ def cmd_sync(args):
     state = load_state(args.state)
     providers = discover_providers(args.provider_config)
     enabled = enabled_model_list(providers)
+    levels = state["levels"]
 
     if args.thought_level is not None and not args.model:
         raise SystemExit("error: --thought-level applies to one model; pass --model <model> as well")
+    explicit = clean_text(args.thought_level) if args.thought_level is not None else None
+    if args.thought_level is not None and not explicit:
+        raise SystemExit("error: --thought-level needs a level, e.g. --thought-level high, or none")
     if args.model:
         if args.model not in enabled:
             raise SystemExit(
@@ -463,21 +670,31 @@ def cmd_sync(args):
     slot_of = dict(state["slotOf"])
     for entry in state["models"].values():
         for s in entry["slots"]:
-            num = int(s.get("slot") or 0)
-            if not num:
-                m = LEGACY_PROFILE_NAME_RE.match(str(s.get("profile") or ""))
-                num = int(m.group(1)) if m else 0
-            if s.get("providerId") and num:
-                slot_of.setdefault(s["providerId"], num)
+            if s["slot"]:
+                slot_of.setdefault(s["providerId"], s["slot"])
+    for pid, num in slots_on_disk(args.agents_dir):
+        slot_of.setdefault(pid, num)  # for when state.json was lost
     next_num = max(slot_of.values(), default=0) + 1
 
-    kept = {} if not args.model else dict(state["models"])
+    kept = {} if not args.model else {m: e for m, e in state["models"].items() if m != args.model}
     names = list(kept) + wanted
     if len({model_slug(m) for m in names}) < len(set(names)):
         raise SystemExit("error: two models map to the same profile name: " + ", ".join(sorted(set(names))))
 
     built = {}
+    no_level = []
     for model in wanted:
+        if explicit is not None and explicit.lower() == "none":
+            levels.pop(model, None)  # back to the built-in default, if there is one
+            level = DEFAULT_THOUGHT_LEVELS.get(model)
+        elif explicit is not None:
+            level = explicit
+            levels[model] = level
+        else:
+            level = effective_level(state, model)
+        if not level:
+            no_level.append(model)
+            continue
         slots = []
         seen = set()
         for p in providers:
@@ -499,15 +716,8 @@ def cmd_sync(args):
                 "profile": profile_name(model, num),
             })
         prev = state["models"].get(model) or {}
-        level = prev.get("thoughtLevel")
-        if args.thought_level is not None:
-            level = None if args.thought_level.lower() == "none" else args.thought_level
-        built[model] = {
-            "thoughtLevel": level,
-            "cursor": (prev.get("cursor") or 0) % len(slots) if slots else 0,
-            "slots": slots,
-        }
-    models = {**kept, **built}
+        built[model] = {"level": level, "cursor": prev.get("cursor", 0) % len(slots) if slots else 0, "slots": slots}
+    models = {**kept, **{m: {"cursor": e["cursor"], "slots": e["slots"]} for m, e in built.items()}}
     active_names = {s["profile"] for entry in models.values() for s in entry["slots"]}
 
     agents_dir = Path(args.agents_dir)
@@ -523,11 +733,25 @@ def cmd_sync(args):
                     "Remove or rename it, then re-run sync."
                 )
 
-    # Remove managed profiles that are no longer in any pool (this also retires the
-    # oc-go-<N> profiles of the single-model versions). Scan the directory rather
-    # than the old state, so orphans go too if state.json was lost.
+    # Write the new profiles first, so a failure here leaves the previous ones in place.
+    changed = []
+    for model, entry in built.items():
+        for s in entry["slots"]:
+            path = agents_dir / f"{s['profile']}.md"
+            content = render_profile(s, entry["level"])
+            old = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else None
+            if old != content:
+                atomic_write(path, content)
+                changed.append(s["profile"])
+
+    # Then remove managed profiles that are no longer in any pool (this also retires the
+    # oc-go-<N> profiles of the single-model versions). Scan the directory rather than
+    # the old state, so orphans go too if state.json was lost. A --model sync only
+    # sweeps that model's own profiles: another model's are "stale" only because the
+    # lost state no longer lists them.
     removed = []
-    for path in sorted(agents_dir.glob("*.md")):
+    sweep = PROFILE_PREFIX + (model_slug(args.model) + "-" if args.model else "")
+    for path in sorted(agents_dir.glob(f"{sweep}*.md")):
         if path.stem in active_names or not path.stem.startswith(PROFILE_PREFIX) or not is_managed(path):
             continue
         try:
@@ -536,24 +760,21 @@ def cmd_sync(args):
         except OSError:
             pass
 
-    changed = []
-    for model, entry in built.items():
-        for s in entry["slots"]:
-            path = agents_dir / f"{s['profile']}.md"
-            content = render_profile(s, entry["thoughtLevel"])
-            old = path.read_text(encoding="utf-8") if path.is_file() else None
-            if old != content:
-                atomic_write(path, content)
-                changed.append(s["profile"])
-
     state["slotOf"] = slot_of
+    state["levels"] = levels
     state["models"] = models
     save_state(args.state, state)
 
+    for model in no_level:
+        log(f"skipped: {model} has no thought level, and ZCode refuses to start a subagent on a profile without "
+            f"one ('No reasoning level selected'). Set it with: sync --model {model} --thought-level <level> "
+            "(ZCode's model list shows a model's valid levels: e.g. max or high for a reasoning model, "
+            "enabled for a simple on/off)")
     if not wanted:
-        log("warning: no enabled OpenCode Go provider or model found; no profiles written")
+        log("warning: no enabled OpenCode Go provider or model found, so the managed profiles were removed. "
+            "Thought levels and slot numbers are kept for when a provider is enabled again")
     for model, entry in built.items():
-        log(f"model {model}  thought level: {entry['thoughtLevel'] or 'model default'}  pool: {len(entry['slots'])}")
+        log(f"model {model}  thought level: {entry['level']}  pool: {len(entry['slots'])}")
         for s in entry["slots"]:
             log(f"  {s['profile']}: {s['providerId']} ({s['providerName']})")
         if args.model:
@@ -577,7 +798,7 @@ def cmd_status(args):
         return 0
     for model, entry in state["models"].items():
         slots = entry["slots"]
-        level = entry["thoughtLevel"] or "model default"
+        level = effective_level(state, model) or f"none (set one: sync --model {model} --thought-level <level>)"
         log(f"model {model}  thought level: {level}  pool: {len(slots)}")
         for i, s in enumerate(slots):
             mark = "*" if i == entry["cursor"] % len(slots) else " "
@@ -609,8 +830,10 @@ def cmd_next(args):
         usable = [s for tier, s in tiers if tier < 3]
         if not usable:
             resets = ", ".join(
-                f"{s['profile']} at {earliest_reset(usage[s['providerId']]['windows'])}" for _, s in tiers
+                f"{s['profile']} at {freed_at(usage[s['providerId']]['windows'])}" for _, s in tiers
             )
+            # Keep what was just fetched, so a retry within the minute makes no new request.
+            save_state(args.state, state)
             raise SystemExit(f"error: every account offering {model} is rate-limited (resets: {resets})")
         ranked = usable
         for s in slots:
@@ -625,7 +848,7 @@ def cmd_next(args):
                      "used after the accounts whose usage is known to be healthy")
         for tier, s in tiers:
             if tier == 3:
-                note(f"{s['profile']}: skipped, rate-limited (resets at {earliest_reset(usage[s['providerId']]['windows'])})")
+                note(f"{s['profile']}: skipped, rate-limited (resets at {freed_at(usage[s['providerId']]['windows'])})")
             elif tier == 2:
                 note(f"{s['profile']}: low on allowance ({usage_col[s['providerId']]})")
         if tiers[0][0] == 2:
@@ -657,13 +880,13 @@ def cmd_usage(args):
             names.setdefault(pid, s.get("providerName") or pid)
             profiles.setdefault(pid, []).append(s["profile"])
     slot_of = state["slotOf"]
-    pids = sorted(set(names) | set(slot_of) | set(keys), key=lambda p: (slot_of.get(p, 10 ** 6), p))
+    pids = sorted(keys, key=lambda p: (slot_of.get(p, 10 ** 6), p))
     if not pids:
-        raise SystemExit("error: no OpenCode Go providers found; run `sync` first")
+        raise SystemExit("error: no enabled OpenCode Go provider in the provider config")
 
-    results = []
     usage = fetch_usage_map(keys, pids, state["usageCache"], args.refresh)
     save_state(args.state, state)
+    results = []
     for pid in pids:
         base = {"providerId": pid, "providerName": names.get(pid) or pid,
                 "slot": slot_of.get(pid), "profiles": profiles.get(pid, [])}
@@ -686,7 +909,7 @@ def cmd_usage(args):
             continue
         for win in USAGE_WINDOWS:
             w = r["usage"][win]
-            log(f"  {win:<8} {str(w.get('percent')):>3}% used  status={w.get('status')}  resetsAt={w.get('resetsAt')}")
+            log(f"  {win:<8} {fmt_pct(w.get('percent')):>4} used  status={w.get('status')}  resetsAt={w.get('resetsAt')}")
     return 0
 
 
@@ -701,7 +924,8 @@ def build_parser():
     s.add_argument("--model", default=None,
                    help="only sync this model (default: every model enabled on an OpenCode Go provider)")
     s.add_argument("--thought-level", default=None,
-                   help="reasoning level for --model (e.g. high); remembered; 'none' removes it")
+                   help="reasoning level for --model, e.g. high, or enabled for a model with a simple on/off; "
+                        "remembered for that model. 'none' returns to the built-in default")
 
     sub.add_parser("status", help="show every model's profiles, thought level and round-robin cursor")
 
@@ -724,17 +948,13 @@ def build_parser():
     return p
 
 
+COMMANDS = {"sync": cmd_sync, "status": cmd_status, "next": cmd_next, "usage": cmd_usage}
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    if args.command == "sync":
-        return cmd_sync(args)
-    if args.command == "status":
-        return cmd_status(args)
-    if args.command == "next":
-        return cmd_next(args)
-    if args.command == "usage":
-        return cmd_usage(args)
-    return 2
+    with state_lock(args.state):
+        return COMMANDS[args.command](args)
 
 
 if __name__ == "__main__":
