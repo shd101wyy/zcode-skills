@@ -7,7 +7,9 @@ exposes deepseek-v4.1-flash gets a user-scope agent profile in ~/.zcode/agents
 so these profiles are how a subagent gets pinned to a specific OpenCode Go
 account. `next` rotates through the pool round-robin using a cursor in
 ~/.zcode/cli/opencode-go-pool/state.json, where `sync` also remembers the
-last --model / --thought-level so omitting them reuses those values.
+last --model / --thought-level so omitting them reuses those values. An
+explicit --model that no enabled provider offers is rejected without
+changing the pool.
 """
 import argparse
 import json
@@ -199,32 +201,36 @@ def cmd_sync(args):
         thought_level = None if args.thought_level.lower() == "none" else args.thought_level
 
     pool = discover_pool(args.provider_config, model)
+    if args.model and not pool:
+        # An explicit --model that nothing offers is a typo or a model that is not
+        # enabled yet; refuse rather than empty the working pool.
+        checked = ", ".join(opencode_go_provider_ids(args.provider_config)) or "none configured"
+        raise SystemExit(
+            f"error: no enabled OpenCode Go provider offers {model} (checked: {checked}). "
+            f"Pool left unchanged: {len(state.get('slots', []))} slot(s) for "
+            f"{state.get('modelId') or DEFAULT_MODEL}. Enable {model} for a provider in ZCode, "
+            "then re-run sync."
+        )
     agents_dir.mkdir(parents=True, exist_ok=True)
-    old_by_pid = {s.get("providerId"): s for s in state.get("slots", []) if s.get("providerId")}
 
-    # Reuse profile slot numbers from previous state; allocate fresh ones after max.
-    used_nums = set()
-    for s in state.get("slots", []):
+    # Slot numbers stick to a provider, even one that leaves the pool (e.g. it lacks the
+    # requested model) and comes back; a new provider gets the next free number.
+    slot_of = dict(state.get("slotOf") or {})
+    for s in state.get("slots", []):  # state written before slotOf existed
         m = PROFILE_NAME_RE.match(str(s.get("profile") or ""))
-        if m:
-            used_nums.add(int(m.group(1)))
-    next_num = max(used_nums) + 1 if used_nums else 1
+        if m and s.get("providerId"):
+            slot_of.setdefault(s.get("providerId"), int(m.group(1)))
+    next_num = max(slot_of.values(), default=0) + 1
 
     new_slots = []
     seen_nums = set()
     for p in pool:
         pid = p["providerId"]
-        prev = old_by_pid.get(pid)
-        if prev:
-            m = PROFILE_NAME_RE.match(str(prev.get("profile") or ""))
-            if m and int(m.group(1)) not in seen_nums:
-                num = int(m.group(1))
-            else:
-                num = next_num
-                next_num += 1
-        else:
+        num = slot_of.get(pid)
+        if num is None or num in seen_nums:
             num = next_num
             next_num += 1
+        slot_of[pid] = num
         seen_nums.add(num)
         slot = dict(p)
         slot["slot"] = num
@@ -268,6 +274,7 @@ def cmd_sync(args):
             changed.append(slot["profile"])
 
     state["slots"] = new_slots
+    state["slotOf"] = slot_of
     state["modelId"] = model
     state["thoughtLevel"] = thought_level
     state["version"] = 1

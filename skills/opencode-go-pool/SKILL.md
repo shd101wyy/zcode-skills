@@ -1,6 +1,6 @@
 ---
 name: opencode-go-pool
-description: Use when the user wants to run work on every OpenCode Go provider/account in turn (round-robin), e.g. "spawn one deepseek-v4.1-flash subagent from each OpenCode Go provider", "spawn subagents from the OpenCode Go pool", "use the next OpenCode Go account", or when adding/removing OpenCode Go providers in the pool. Covers syncing per-provider agent profiles and spawning subagents pinned to each provider.
+description: Use when the user wants to run work on every OpenCode Go provider/account in turn (round-robin), e.g. "spawn one deepseek-v4.1-flash subagent from each OpenCode Go provider", "spawn subagents from the OpenCode Go pool", "use the next OpenCode Go account", or when adding/removing OpenCode Go providers in the pool or changing its model. Covers syncing per-provider agent profiles and spawning subagents pinned to each provider.
 ---
 
 # OpenCode Go provider pool
@@ -23,30 +23,37 @@ The profiles are user-scope (`~/.zcode/agents/oc-go-<N>.md`), so they exist in e
    ```bash
    python3 -I "<this skill directory>/scripts/opencode_go_pool.py" status
    ```
-2. Pick slots round-robin:
+2. If the user names a model and it isn't the pool's model (the `model:` line of `status`, or the model in a profile's description), switch first:
+   ```bash
+   python3 -I "<this skill directory>/scripts/opencode_go_pool.py" sync --model <model>
+   ```
+   - Rewrites every `oc-go-<N>` profile to that model. There is one pool, so the previous model is no longer available from it.
+   - Fails without changing anything when no enabled OpenCode Go provider offers the model: enable it in Settings → Providers, then re-run.
+   - Wait a turn before spawning (see Timing rule).
+3. Pick slots round-robin:
    ```bash
    python3 -I "<this skill directory>/scripts/opencode_go_pool.py" next <N>
    ```
    - Prints `profile<TAB>providerId<TAB>modelId<TAB>providerName`, one per line, and advances the cursor.
    - For "one subagent from **each** provider", set `N` to the pool size (the `pool:` count from `status`). `next` wraps, so it still returns one per provider from any cursor.
-3. Spawn one `Agent` tool call per line, **all in a single message** so they run concurrently, with `subagent_type` = the profile name (e.g. `oc-go-1`). Never pass a model — the profile pins it.
-4. Report each subagent's answer plus the provider from the `next` line (profile → providerId).
+4. Spawn one `Agent` tool call per line, **all in a single message** so they run concurrently, with `subagent_type` = the profile name (e.g. `oc-go-1`). Never pass a model — the profile pins it.
+5. Report each subagent's answer plus the provider from the `next` line (profile → providerId).
 
 Note: `status`/`next` are Bash calls, which may prompt for approval depending on the session's permission mode. If the session's agent listing already shows the pool profiles and the user just wants "one from each provider", you can skip `next` and use the listed `oc-go-*` profiles directly (one each) — `next` is for round-robin "next account" requests across turns.
 
 ## When the pool may have changed (sync)
 
-Run sync when the user added/removed/disabled an OpenCode Go account or asked to refresh the pool:
+Run sync when the user added/removed/disabled an OpenCode Go account, asked to refresh the pool, or asked for another model:
 
 ```bash
 python3 -I "<this skill directory>/scripts/opencode_go_pool.py" sync --thought-level high
 ```
 
 - Source of truth: `~/.zcode/v2/provider_config.json` → `config.providerConfigRules.providerRules`.
-- A provider joins the pool when: `enabled !== false`, id/name/template contains `opencode-go` / `opencode go`, and `deepseek-v4.1-flash` is enabled or listed for it (`modelConfigRules.providerModelRules`, `personalModelIds`, `modelOrder`).
+- A provider joins the pool when: `enabled !== false`, id/name/template contains `opencode-go` / `opencode go`, and the pool's model (default `deepseek-v4.1-flash`) is enabled or listed for it (`modelConfigRules.providerModelRules`, `personalModelIds`, `modelOrder`).
 - Pool order follows `config.providerOrder`, then provider id.
-- Writes/updates `~/.zcode/agents/oc-go-<N>.md` (marker `managed-by: opencode-go-pool`); stale managed profiles are removed. Existing slot numbers are preserved for existing providers.
-- `--model` and `--thought-level` are remembered from the previous `sync`, so pass them only to change them (`--thought-level none` removes the level).
+- Writes/updates `~/.zcode/agents/oc-go-<N>.md` (marker `managed-by: opencode-go-pool`); stale managed profiles are removed. A provider keeps its slot number across syncs, even when it leaves the pool and comes back.
+- `--model` and `--thought-level` are remembered from the previous `sync`, so pass them only to change them (`--thought-level none` removes the level). An explicit `--model` that no enabled OpenCode Go provider offers fails and leaves the pool unchanged.
 
 ### Timing rule
 
@@ -54,10 +61,11 @@ Agent profiles are snapshotted at the **start of a turn**. If `sync` just create
 
 - In a fresh session with existing profiles: spawn immediately; `sync` is a no-op.
 - If a new provider was added and `sync` created a new profile: tell the user the profile is ready and ask them to send any message (e.g. "continue") so the next turn picks it up, then spawn.
+- If `sync --model` switched the pool: wait the same way. This turn's snapshot was taken before the rewrite, so spawning now could use the old model.
 
 ## Commands
 
-- `sync [--model deepseek-v4.1-flash] [--thought-level high|none]` — discover providers, write profiles, update state. Omitted flags reuse the previous `sync`'s values.
+- `sync [--model deepseek-v4.1-flash] [--thought-level high|none]` — discover providers, write profiles, update state. Omitted flags reuse the previous `sync`'s values; an explicit `--model` that no provider offers fails without changing anything.
 - `status` — show model, thought level, pool, cursor, and which slot is next (`*`).
 - `next <N>` — print next N slots round-robin and advance the cursor.
 

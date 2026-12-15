@@ -131,6 +131,8 @@ The profile's frontmatter pins the provider/model (`model: <providerId>/deepseek
 
 Pool slots, the round-robin cursor and the last `--model` / `--thought-level` are persisted in `~/.zcode/cli/opencode-go-pool/state.json` (outside the skill directory). Omit either flag to reuse the previous value; pass `--thought-level none` to drop the level.
 
+To switch the pool to another model, enable it for each OpenCode Go provider in **Settings → Providers**, then run `sync --model <model>`. If no enabled provider offers it, `sync` fails and leaves the pool unchanged. Slot numbers belong to the provider and persist in `state.json`, so `oc-go-1` keeps meaning the same account across model switches.
+
 Useful script options:
 
 ```bash
@@ -141,7 +143,7 @@ python3 -I <skill-dir>/scripts/opencode_go_pool.py sync --model deepseek-v4.1-fl
 python3 -I <skill-dir>/scripts/opencode_go_pool.py --provider-config <path> --agents-dir <path> --state <path> ...
 ```
 
-**Timing rule:** ZCode snapshots agent profiles at the start of a turn. If `sync` created a *new* profile during the current turn, it becomes selectable from the next turn (send any message, e.g. "continue"), then spawn. Profiles that already existed are selectable immediately in a new session.
+**Timing rule:** ZCode snapshots agent profiles at the start of a turn. If `sync` created a *new* profile during the current turn, it becomes selectable from the next turn (send any message, e.g. "continue"), then spawn. Profiles that already existed are selectable immediately in a new session. A `sync --model` switch rewrites existing profiles; this turn's snapshot was taken before the rewrite, so spawn from the next turn there too.
 
 ## Use
 
@@ -163,6 +165,12 @@ Round-robin across turns:
 > Use the opencode-go-pool skill to spawn the next 2 subagents from the pool and ask them what time it is.
 
 Skip `next` when you just want one per provider and the profiles are already listed: the agent can use `oc-go-1`, `oc-go-2`, ... directly.
+
+Another model (enable it for each OpenCode Go provider in **Settings → Providers** first):
+
+> Use the opencode-go-pool skill to switch the pool to grok-4.7, then spawn one subagent from each OpenCode Go provider and ask them what time it is.
+
+The agent runs `sync --model grok-4.7`, which rewrites every `oc-go-<N>` profile to that model — there is one pool, so the previous model is no longer available from it — and spawns from the next turn.
 
 Verify which provider a subagent actually used (ZCode session DB, read-only):
 
