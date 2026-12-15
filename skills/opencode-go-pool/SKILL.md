@@ -7,10 +7,10 @@ description: Use when the user wants to run work on every OpenCode Go provider/a
 
 ZCode's `Agent` tool has **no per-call model parameter**: a subagent's model comes from its agent profile (or inherits the parent session's model). So to run subagents on specific OpenCode Go accounts, we keep one **user-scope agent profile per provider** in `~/.zcode/agents/` and rotate through them.
 
-The helper script is `scripts/opencode_go_pool.py` next to this file. Run it with a Python 3 interpreter (`python3 -I` on macOS/Linux, `python -I` on Windows; if `python3` is missing, try `python`):
+The helper script is `scripts/opencode_go_pool.py` next to this file. Run it with a Python 3 interpreter (`python3 -I` on macOS/Linux, `python -I` on Windows; if `python3` is missing, try `python`). Shell variables and functions don't carry over between Bash calls, so write the command out in full each time:
 
 ```bash
-POOL="python3 -I <this skill directory>/scripts/opencode_go_pool.py"
+python3 -I "<this skill directory>/scripts/opencode_go_pool.py" <command>
 ```
 
 Runtime state (slots + round-robin cursor) lives outside the skill, in `~/.zcode/cli/opencode-go-pool/state.json`. Override with `--state <path>` if needed.
@@ -21,11 +21,11 @@ The profiles are user-scope (`~/.zcode/agents/oc-go-<N>.md`), so they exist in e
 
 1. Check the session's available agent types (the ambient listing) or run:
    ```bash
-   $POOL status
+   python3 -I "<this skill directory>/scripts/opencode_go_pool.py" status
    ```
 2. Pick slots round-robin:
    ```bash
-   $POOL next <N>
+   python3 -I "<this skill directory>/scripts/opencode_go_pool.py" next <N>
    ```
    - Prints `profile<TAB>providerId<TAB>modelId<TAB>providerName`, one per line, and advances the cursor.
    - For "one subagent from **each** provider", set `N` to the pool size (the `pool:` count from `status`). `next` wraps, so it still returns one per provider from any cursor.
@@ -39,13 +39,14 @@ Note: `status`/`next` are Bash calls, which may prompt for approval depending on
 Run sync when the user added/removed/disabled an OpenCode Go account or asked to refresh the pool:
 
 ```bash
-$POOL sync --thought-level high
+python3 -I "<this skill directory>/scripts/opencode_go_pool.py" sync --thought-level high
 ```
 
 - Source of truth: `~/.zcode/v2/provider_config.json` → `config.providerConfigRules.providerRules`.
 - A provider joins the pool when: `enabled !== false`, id/name/template contains `opencode-go` / `opencode go`, and `deepseek-v4.1-flash` is enabled or listed for it (`modelConfigRules.providerModelRules`, `personalModelIds`, `modelOrder`).
 - Pool order follows `config.providerOrder`, then provider id.
 - Writes/updates `~/.zcode/agents/oc-go-<N>.md` (marker `managed-by: opencode-go-pool`); stale managed profiles are removed. Existing slot numbers are preserved for existing providers.
+- `--model` and `--thought-level` are remembered from the previous `sync`, so pass them only to change them (`--thought-level none` removes the level).
 
 ### Timing rule
 
@@ -56,8 +57,8 @@ Agent profiles are snapshotted at the **start of a turn**. If `sync` just create
 
 ## Commands
 
-- `sync [--model deepseek-v4.1-flash] [--thought-level high]` — discover providers, write profiles, update state.
-- `status` — show pool, cursor, and which slot is next (`*`).
+- `sync [--model deepseek-v4.1-flash] [--thought-level high|none]` — discover providers, write profiles, update state. Omitted flags reuse the previous `sync`'s values.
+- `status` — show model, thought level, pool, cursor, and which slot is next (`*`).
 - `next <N>` — print next N slots round-robin and advance the cursor.
 
 Global options: `--provider-config <path>`, `--agents-dir <path>`, `--state <path>`.

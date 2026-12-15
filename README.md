@@ -127,9 +127,9 @@ This discovers every enabled OpenCode Go provider that exposes the model and wri
 | `~/.zcode/agents/oc-go-2.md` | `<provider-2>/deepseek-v4.1-flash` |
 | ... | ... |
 
-The profile's frontmatter pins the provider/model (`model: <providerId>/deepseek-v4.1-flash`) — ZCode's `Agent` tool has no per-call model parameter, so this is the only way to make a subagent run on a specific OpenCode Go account. Profiles are marked `managed-by: opencode-go-pool`, and stale managed profiles are removed when a provider disappears.
+The profile's frontmatter pins the provider/model (`model: <providerId>/deepseek-v4.1-flash`) — ZCode's `Agent` tool has no per-call model parameter, so this is the only way to make a subagent run on a specific OpenCode Go account. Profiles are marked `managed-by: opencode-go-pool`: stale managed profiles are removed when a provider disappears, and `sync` refuses to overwrite an `oc-go-<N>.md` it didn't write.
 
-Pool slots and the round-robin cursor are persisted in `~/.zcode/cli/opencode-go-pool/state.json` (outside the skill directory).
+Pool slots, the round-robin cursor and the last `--model` / `--thought-level` are persisted in `~/.zcode/cli/opencode-go-pool/state.json` (outside the skill directory). Omit either flag to reuse the previous value; pass `--thought-level none` to drop the level.
 
 Useful script options:
 
@@ -178,7 +178,7 @@ Subagent child sessions are named `sess_subagent_<agentId>`; `model_usage.provid
 # Remove the installed skill (only the link; do NOT use rm -r on a junction)
 rm ~/.zcode/skills/opencode-go-pool                         # libc symlink (macOS/Linux)
 cmd /c "rmdir %USERPROFILE%\.zcode\skills\opencode-go-pool" # Windows junction/symlink (if not using Git Bash rm)
-rm ~/.zcode/agents/oc-go-*.md                               # generated profiles (only managed ones)
+rm ~/.zcode/agents/oc-go-*.md                               # generated profiles (every oc-go-*.md, managed or not)
 rm -r ~/.zcode/cli/opencode-go-pool                         # cursor/state
 ```
 
