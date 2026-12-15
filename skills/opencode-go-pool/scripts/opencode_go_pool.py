@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Sync ZCode subagent profiles for the OpenCode Go provider pool.
+"""Manage ZCode subagent profiles for the OpenCode Go provider pool.
 
-Each enabled OpenCode Go provider in ~/.zcode/v2/provider_config.json that
-exposes deepseek-v4.1-flash gets a user-scope agent profile in ~/.zcode/agents
-(oc-go-1.md, oc-go-2.md, ...). The Agent tool has no per-call model parameter,
-so these profiles are how a subagent gets pinned to a specific OpenCode Go
-account. `next` rotates through the pool round-robin using a cursor in
-~/.zcode/cli/opencode-go-pool/state.json, where `sync` also remembers the
-last --model / --thought-level so omitting them reuses those values. An
-explicit --model that no enabled provider offers is rejected without
-changing the pool.
+Every model that is enabled on at least one OpenCode Go provider in
+~/.zcode/v2/provider_config.json gets one user-scope agent profile per
+provider that offers it, in ~/.zcode/agents (oc-go-<model>-1.md,
+oc-go-<model>-2.md, ...). The Agent tool has no per-call model parameter,
+so these profiles are how a subagent gets pinned to a specific model on a
+specific OpenCode Go account.
+
+`sync` (re)builds the profiles: plain `sync` covers every enabled model,
+`sync --model X` only X. `next` picks profiles for one model, by default
+the accounts with the most allowance left across the rolling / weekly /
+monthly usage windows (`--by rr` is plain round-robin). `usage` shows each
+account's windows. Slots, cursors and settings live in
+~/.zcode/cli/opencode-go-pool/state.json.
 """
 import argparse
 import json
@@ -17,8 +21,10 @@ import os
 import re
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 DEFAULT_MODEL = "deepseek-v4.1-flash"
@@ -27,13 +33,16 @@ DEFAULT_PROVIDER_CONFIG = HOME / ".zcode" / "v2" / "provider_config.json"
 DEFAULT_AGENTS_DIR = HOME / ".zcode" / "agents"
 DEFAULT_STATE = HOME / ".zcode" / "cli" / "opencode-go-pool" / "state.json"
 
-PROFILE_NAME_RE = re.compile(r"^oc-go-(\d+)$")
+PROFILE_PREFIX = "oc-go-"
+LEGACY_PROFILE_NAME_RE = re.compile(r"^oc-go-(\d+)$")  # single-model scheme, before per-model profiles
 MANAGED_MARKER = "managed-by: opencode-go-pool"
 
 USAGE_URL = "https://opencode.ai/inference/go/v1/usage"
 # Cloudflare rejects urllib's default User-Agent on this endpoint.
 HTTP_USER_AGENT = "zcode-skills-opencode-go-pool/1.0"
 USAGE_WINDOWS = ("rolling", "weekly", "monthly")
+USAGE_CACHE_TTL = 60  # seconds a fetched usage result is reused by later `next` calls
+DEFAULT_RESERVE = 5  # percent that must be left in every window to be a first-choice pick
 
 SYSTEM_PROMPT = """You are a general-purpose subagent running on the OpenCode Go provider pool.
 Complete the task assigned by the caller using the tools available to you.
@@ -42,6 +51,10 @@ Be concise; report the result to the caller. Never create files unless the task 
 
 def log(msg):
     print(msg)
+
+
+def note(msg):
+    print(msg, file=sys.stderr)
 
 
 def load_json(path):
@@ -68,14 +81,45 @@ def atomic_write(path, text):
             pass
 
 
-def discover_pool(config_path, model):
+# ---------------------------------------------------------------- providers
+
+def load_provider_config(config_path):
     config = load_json(config_path)
     if not isinstance(config, dict):
         raise SystemExit(f"error: provider config not found or invalid: {config_path}")
     root = config.get("config") or {}
     rules = (root.get("providerConfigRules") or {}).get("providerRules") or []
-    order = root.get("providerOrder") or []
     model_rules = (root.get("modelConfigRules") or {}).get("providerModelRules") or []
+    return rules, root.get("providerOrder") or [], model_rules
+
+
+def is_opencode_go(rule):
+    pid = str(rule.get("providerId") or "")
+    name = str(rule.get("providerName") or "")
+    template = str(rule.get("templateId") or "")
+    hay = f"{pid} {name} {template}".lower()
+    return "opencode-go" in hay or "opencode go" in hay
+
+
+def enabled_models(pid, rule_cfg, model_rules):
+    """Models switched on for a provider: personalModelIds plus model rules with
+    enabled=true, minus rules with enabled=false, in the provider's modelOrder."""
+    enabled = {str(m) for m in (rule_cfg.get("personalModelIds") or []) if m}
+    for mr in model_rules:
+        if mr.get("providerId") != pid or not mr.get("modelId"):
+            continue
+        flag = (mr.get("config") or {}).get("enabled")
+        if flag is True:
+            enabled.add(str(mr["modelId"]))
+        elif flag is False:
+            enabled.discard(str(mr["modelId"]))
+    ordered = [str(m) for m in (rule_cfg.get("modelOrder") or []) if str(m) in enabled]
+    return ordered + sorted(enabled - set(ordered))
+
+
+def discover_providers(config_path):
+    """Enabled OpenCode Go providers in providerOrder, each with its enabled models."""
+    rules, order, model_rules = load_provider_config(config_path)
 
     def order_pos(pid):
         try:
@@ -83,63 +127,31 @@ def discover_pool(config_path, model):
         except ValueError:
             return len(order) + 1
 
-    def is_opencode_go(rule):
-        pid = str(rule.get("providerId") or "")
-        name = str(rule.get("providerName") or "")
-        template = str(rule.get("templateId") or "")
-        hay = f"{pid} {name} {template}".lower()
-        return "opencode-go" in hay or "opencode go" in hay
-
-    def model_available(pid, rule_cfg):
-        for mr in model_rules:
-            if mr.get("providerId") != pid or mr.get("modelId") != model:
-                continue
-            mr_cfg = mr.get("config") or {}
-            if mr_cfg.get("enabled") is False:
-                return False
-            if mr_cfg.get("enabled") is True:
-                return True
-        personal = rule_cfg.get("personalModelIds") or []
-        order_ids = rule_cfg.get("modelOrder") or []
-        return model in personal or model in order_ids
-
-    pool = []
+    providers = []
     for rule in rules:
-        if rule.get("enabled") is False:
-            continue
-        if not is_opencode_go(rule):
+        if rule.get("enabled") is False or not is_opencode_go(rule):
             continue
         pid = str(rule.get("providerId") or "").strip()
         if not pid:
             continue
-        rule_cfg = rule.get("config") or {}
-        if not model_available(pid, rule_cfg):
-            continue
-        pool.append({
+        providers.append({
             "providerId": pid,
             "providerName": str(rule.get("providerName") or pid),
             "templateId": str(rule.get("templateId") or ""),
-            "modelId": model,
+            "models": enabled_models(pid, rule.get("config") or {}, model_rules),
         })
-    pool.sort(key=lambda p: (order_pos(p["providerId"]), p["providerId"]))
-    return pool
+    providers.sort(key=lambda p: (order_pos(p["providerId"]), p["providerId"]))
+    return providers
 
 
-def opencode_go_provider_ids(config_path):
-    """All enabled OpenCode Go provider ids, regardless of model availability."""
-    config = load_json(config_path) or {}
-    root = config.get("config") or {}
-    rules = (root.get("providerConfigRules") or {}).get("providerRules") or []
-    ids = []
-    for rule in rules:
-        if rule.get("enabled") is False:
-            continue
-        pid = str(rule.get("providerId") or "").strip()
-        name = str(rule.get("providerName") or "").lower()
-        template = str(rule.get("templateId") or "").lower()
-        if pid and ("opencode-go" in pid.lower() or "opencode-go" in template or "opencode go" in name):
-            ids.append(pid)
-    return ids
+def enabled_model_list(providers):
+    """Every enabled model, in the order the providers list them."""
+    models = []
+    for p in providers:
+        for m in p["models"]:
+            if m not in models:
+                models.append(m)
+    return models
 
 
 def provider_api_keys(config_path):
@@ -184,6 +196,17 @@ def fetch_usage(api_key, timeout=15):
         return None, f"{type(exc).__name__}: {exc}"
 
 
+# ------------------------------------------------------------------ profiles
+
+def model_slug(model):
+    """Model id as it appears in profile names: lower-case letters, digits, dot, dash."""
+    return re.sub(r"[^a-z0-9.-]+", "-", model.lower()).strip("-.")
+
+
+def profile_name(model, slot):
+    return f"{PROFILE_PREFIX}{model_slug(model)}-{slot}"
+
+
 def clean_text(value):
     return str(value).replace('"', "'").replace("\n", " ").strip()
 
@@ -201,8 +224,7 @@ def render_profile(slot, thought_level=None):
     pid = slot["providerId"]
     model = slot["modelId"]
     desc = clean_text(
-        f"OpenCode Go pool slot {slot['slot']} - provider {slot['providerName']} "
-        f"({pid}), model {model}."
+        f"OpenCode Go pool: {model} on {slot['providerName']} ({pid}), slot {slot['slot']}."
     )
     lines = [
         "---",
@@ -222,210 +244,420 @@ def render_profile(slot, thought_level=None):
     return "\n".join(lines)
 
 
+# --------------------------------------------------------------------- state
+
 def load_state(state_path):
     state = load_json(Path(state_path))
     if not isinstance(state, dict):
         state = {}
-    if not isinstance(state.get("slots"), list):
-        state["slots"] = []
-    if not isinstance(state.get("cursor"), int) or state["cursor"] < 0:
-        state["cursor"] = 0
-    state.setdefault("version", 1)
-    return state
+    if "models" not in state:
+        # State from the single-model versions: one pool, profiles named oc-go-<N>.
+        legacy = state.get("slots") if isinstance(state.get("slots"), list) else []
+        legacy = [s for s in legacy if isinstance(s, dict)]
+        models = {}
+        if legacy:
+            models[str(state.get("modelId") or DEFAULT_MODEL)] = {
+                "thoughtLevel": state.get("thoughtLevel") or None,
+                "cursor": int(state.get("cursor") or 0) % len(legacy),
+                "slots": legacy,
+            }
+        state = {"slotOf": state.get("slotOf") or {}, "models": models}
+
+    models = {}
+    raw_models = state.get("models") if isinstance(state.get("models"), dict) else {}
+    for model, entry in raw_models.items():
+        if not isinstance(entry, dict):
+            continue
+        slots = [s for s in (entry.get("slots") or []) if isinstance(s, dict)]
+        cursor = entry.get("cursor")
+        cursor = cursor if isinstance(cursor, int) and cursor >= 0 else 0
+        models[str(model)] = {
+            "thoughtLevel": entry.get("thoughtLevel") or None,
+            "cursor": cursor % len(slots) if slots else 0,
+            "slots": slots,
+        }
+
+    slot_of = state.get("slotOf") if isinstance(state.get("slotOf"), dict) else {}
+    picked = state.get("picked") if isinstance(state.get("picked"), dict) else {}
+    cache = state.get("usageCache") if isinstance(state.get("usageCache"), dict) else {}
+    return {
+        "version": 2,
+        "slotOf": {str(k): v for k, v in slot_of.items() if isinstance(v, int)},
+        "picked": {str(k): v for k, v in picked.items() if isinstance(v, int)},
+        "pickSeq": state.get("pickSeq") if isinstance(state.get("pickSeq"), int) else 0,
+        "usageCache": {str(k): v for k, v in cache.items()
+                       if isinstance(v, dict) and isinstance(v.get("windows"), dict)},
+        "models": models,
+    }
 
 
 def save_state(state_path, state):
     atomic_write(Path(state_path), json.dumps(state, ensure_ascii=False, indent=2) + "\n")
 
 
+def default_model(state):
+    synced = [m for m, e in state["models"].items() if e["slots"]]
+    if DEFAULT_MODEL in synced:
+        return DEFAULT_MODEL
+    if len(synced) == 1:
+        return synced[0]
+    raise SystemExit(
+        "error: pass --model <model>"
+        + (f"; synced models: {', '.join(synced)}" if synced else "; run `sync` first")
+    )
+
+
+# --------------------------------------------------------------------- usage
+
+def parse_windows(payload):
+    usage = payload.get("usage") or {}
+    windows = {}
+    for win in USAGE_WINDOWS:
+        w = usage.get(win) or {}
+        windows[win] = {
+            "status": w.get("status"),
+            "percent": w.get("percent"),
+            "resetsAt": w.get("resetsAt"),
+        }
+    return windows
+
+
+def fetch_usage_map(keys, provider_ids, cache, refresh):
+    """providerId -> {"windows": {...}} or {"error": text}; a result is reused
+    for USAGE_CACHE_TTL seconds so back-to-back `next` calls make one request."""
+    now = time.time()
+    result = {}
+    todo = []
+    for pid in provider_ids:
+        hit = cache.get(pid) or {}
+        fresh = not refresh and now - float(hit.get("ts") or 0) < USAGE_CACHE_TTL
+        if fresh:
+            result[pid] = {"windows": hit["windows"]}
+        else:
+            todo.append(pid)
+
+    def work(pid):
+        key = keys.get(pid)
+        if not key:
+            return pid, {"error": "no apiKey in provider config"}
+        status, payload = fetch_usage(key)
+        if status != 200 or not isinstance(payload, dict):
+            return pid, {"error": str(payload)}
+        return pid, {"windows": parse_windows(payload)}
+
+    if todo:
+        with ThreadPoolExecutor(max_workers=min(4, len(todo))) as pool:
+            for pid, res in pool.map(work, todo):
+                result[pid] = res
+                if "windows" in res:
+                    cache[pid] = {"ts": now, "windows": res["windows"]}
+    return result
+
+
+def usage_left(windows):
+    """Percent left per window, or None when a window has no usable percent."""
+    left = {}
+    for win in USAGE_WINDOWS:
+        pct = (windows.get(win) or {}).get("percent")
+        if isinstance(pct, bool) or not isinstance(pct, (int, float)):
+            return None
+        left[win] = 100.0 - float(pct)
+    return left
+
+
+def is_limited(windows):
+    for win in USAGE_WINDOWS:
+        w = windows.get(win) or {}
+        pct = w.get("percent")
+        if w.get("status") == "rate-limited" or (isinstance(pct, (int, float)) and pct >= 100):
+            return True
+    return False
+
+
+def earliest_reset(windows):
+    times = [w.get("resetsAt") for w in windows.values() if w.get("resetsAt")]
+    return min(times) if times else "unknown"
+
+
+def fmt_pct(value):
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return f"{value}%"
+
+
+def rank_slots(slots, usage, picked, reserve):
+    """Order accounts for picking. Returns [(tier, slot)], best first.
+
+    tier 0: usage known and every window has at least `reserve` percent left
+    tier 1: usage unknown (no API key, or the usage endpoint failed)
+    tier 2: usage known but some window is nearly exhausted
+    tier 3: rate-limited in some window; only reported, never picked
+
+    Within a tier the account with the most left in its tightest window goes
+    first (ties: most monthly left, then weekly, then least recently picked),
+    so no window is run into the ground while another account has room.
+    """
+    def key(slot):
+        pid = slot["providerId"]
+        tail = (picked.get(pid, 0), slot.get("slot", 0))
+        windows = (usage.get(pid) or {}).get("windows")
+        if not windows:
+            return (1, 0.0, 0.0, 0.0) + tail
+        if is_limited(windows):
+            return (3, 0.0, 0.0, 0.0) + tail
+        left = usage_left(windows)
+        if left is None:
+            return (1, 0.0, 0.0, 0.0) + tail
+        head = min(left.values())
+        tier = 0 if head >= reserve else 2
+        return (tier, -head, -left["monthly"], -left["weekly"]) + tail
+
+    ranked = sorted(((key(s), s) for s in slots), key=lambda pair: pair[0])
+    return [(k[0], s) for k, s in ranked]
+
+
+# ------------------------------------------------------------------ commands
+
 def cmd_sync(args):
-    agents_dir = Path(args.agents_dir)
     state = load_state(args.state)
+    providers = discover_providers(args.provider_config)
+    enabled = enabled_model_list(providers)
 
-    # Omitted flags reuse the values from the previous sync.
-    model = args.model or state.get("modelId") or DEFAULT_MODEL
-    if args.thought_level is None:
-        thought_level = state.get("thoughtLevel") or None
+    if args.thought_level is not None and not args.model:
+        raise SystemExit("error: --thought-level applies to one model; pass --model <model> as well")
+    if args.model:
+        if args.model not in enabled:
+            raise SystemExit(
+                f"error: no enabled OpenCode Go provider offers {args.model} "
+                f"(enabled models: {', '.join(enabled) or 'none'}). Pool left unchanged. "
+                f"Enable {args.model} for a provider in ZCode (Settings > Providers), then re-run sync."
+            )
+        wanted = [args.model]
     else:
-        thought_level = None if args.thought_level.lower() == "none" else args.thought_level
+        wanted = enabled
 
-    pool = discover_pool(args.provider_config, model)
-    if args.model and not pool:
-        # An explicit --model that nothing offers is a typo or a model that is not
-        # enabled yet; refuse rather than empty the working pool.
-        checked = ", ".join(opencode_go_provider_ids(args.provider_config)) or "none configured"
-        raise SystemExit(
-            f"error: no enabled OpenCode Go provider offers {model} (checked: {checked}). "
-            f"Pool left unchanged: {len(state.get('slots', []))} slot(s) for "
-            f"{state.get('modelId') or DEFAULT_MODEL}. Enable {model} for a provider in ZCode, "
-            "then re-run sync."
-        )
-    agents_dir.mkdir(parents=True, exist_ok=True)
-
-    # Slot numbers stick to a provider, even one that leaves the pool (e.g. it lacks the
-    # requested model) and comes back; a new provider gets the next free number.
-    slot_of = dict(state.get("slotOf") or {})
-    for s in state.get("slots", []):  # state written before slotOf existed
-        m = PROFILE_NAME_RE.match(str(s.get("profile") or ""))
-        if m and s.get("providerId"):
-            slot_of.setdefault(s.get("providerId"), int(m.group(1)))
+    # Slot numbers stick to a provider, even one that leaves a pool and comes back;
+    # a new provider gets the next free number.
+    slot_of = dict(state["slotOf"])
+    for entry in state["models"].values():
+        for s in entry["slots"]:
+            num = int(s.get("slot") or 0)
+            if not num:
+                m = LEGACY_PROFILE_NAME_RE.match(str(s.get("profile") or ""))
+                num = int(m.group(1)) if m else 0
+            if s.get("providerId") and num:
+                slot_of.setdefault(s["providerId"], num)
     next_num = max(slot_of.values(), default=0) + 1
 
-    new_slots = []
-    seen_nums = set()
-    for p in pool:
-        pid = p["providerId"]
-        num = slot_of.get(pid)
-        if num is None or num in seen_nums:
-            num = next_num
-            next_num += 1
-        slot_of[pid] = num
-        seen_nums.add(num)
-        slot = dict(p)
-        slot["slot"] = num
-        slot["profile"] = f"oc-go-{num}"
-        slot["modelId"] = model
-        new_slots.append(slot)
+    kept = {} if not args.model else dict(state["models"])
+    names = list(kept) + wanted
+    if len({model_slug(m) for m in names}) < len(set(names)):
+        raise SystemExit("error: two models map to the same profile name: " + ", ".join(sorted(set(names))))
 
-    active_pids = {s["providerId"] for s in new_slots}
-    active_names = {s["profile"] for s in new_slots}
+    built = {}
+    for model in wanted:
+        slots = []
+        seen = set()
+        for p in providers:
+            if model not in p["models"]:
+                continue
+            pid = p["providerId"]
+            num = slot_of.get(pid)
+            if num is None or num in seen:
+                num = next_num
+                next_num += 1
+            slot_of[pid] = num
+            seen.add(num)
+            slots.append({
+                "providerId": pid,
+                "providerName": p["providerName"],
+                "templateId": p["templateId"],
+                "modelId": model,
+                "slot": num,
+                "profile": profile_name(model, num),
+            })
+        prev = state["models"].get(model) or {}
+        level = prev.get("thoughtLevel")
+        if args.thought_level is not None:
+            level = None if args.thought_level.lower() == "none" else args.thought_level
+        built[model] = {
+            "thoughtLevel": level,
+            "cursor": (prev.get("cursor") or 0) % len(slots) if slots else 0,
+            "slots": slots,
+        }
+    models = {**kept, **built}
+    active_names = {s["profile"] for entry in models.values() for s in entry["slots"]}
+
+    agents_dir = Path(args.agents_dir)
+    agents_dir.mkdir(parents=True, exist_ok=True)
 
     # Never replace a profile this tool doesn't manage.
-    for name in sorted(active_names):
-        path = agents_dir / f"{name}.md"
-        if path.exists() and not is_managed(path):
-            raise SystemExit(
-                f"error: refusing to overwrite {path}: it is not managed by opencode-go-pool. "
-                "Remove or rename it, then re-run sync."
-            )
+    for entry in built.values():
+        for s in entry["slots"]:
+            path = agents_dir / f"{s['profile']}.md"
+            if path.exists() and not is_managed(path):
+                raise SystemExit(
+                    f"error: refusing to overwrite {path}: it is not managed by opencode-go-pool. "
+                    "Remove or rename it, then re-run sync."
+                )
 
-    # Remove managed profiles that are no longer in the pool. Scan the directory
-    # rather than the old state, so orphans go too if state.json was lost.
-    removed_profiles = []
+    # Remove managed profiles that are no longer in any pool (this also retires the
+    # oc-go-<N> profiles of the single-model versions). Scan the directory rather
+    # than the old state, so orphans go too if state.json was lost.
+    removed = []
     for path in sorted(agents_dir.glob("*.md")):
-        if path.stem in active_names or not PROFILE_NAME_RE.match(path.stem):
-            continue
-        if not is_managed(path):
+        if path.stem in active_names or not path.stem.startswith(PROFILE_PREFIX) or not is_managed(path):
             continue
         try:
             path.unlink()
-            removed_profiles.append(path.stem)
+            removed.append(path.stem)
         except OSError:
             pass
 
     changed = []
-    for slot in new_slots:
-        path = agents_dir / f"{slot['profile']}.md"
-        content = render_profile(slot, thought_level)
-        old = path.read_text(encoding="utf-8") if path.is_file() else None
-        if old != content:
-            atomic_write(path, content)
-            changed.append(slot["profile"])
+    for model, entry in built.items():
+        for s in entry["slots"]:
+            path = agents_dir / f"{s['profile']}.md"
+            content = render_profile(s, entry["thoughtLevel"])
+            old = path.read_text(encoding="utf-8") if path.is_file() else None
+            if old != content:
+                atomic_write(path, content)
+                changed.append(s["profile"])
 
-    state["slots"] = new_slots
     state["slotOf"] = slot_of
-    state["modelId"] = model
-    state["thoughtLevel"] = thought_level
-    state["version"] = 1
-    if new_slots:
-        state["cursor"] = state["cursor"] % len(new_slots)
-    else:
-        state["cursor"] = 0
+    state["models"] = models
     save_state(args.state, state)
 
-    log(f"pool: {len(new_slots)} provider(s) for {model}")
-    for s in new_slots:
-        log(f"  {s['profile']}: {s['providerId']} ({s['providerName']}) -> {s['providerId']}/{s['modelId']}")
-    for pid in opencode_go_provider_ids(args.provider_config):
-        if pid not in active_pids:
-            log(f"  skipped: {pid} (model {model} not enabled/available)")
+    if not wanted:
+        log("warning: no enabled OpenCode Go provider or model found; no profiles written")
+    for model, entry in built.items():
+        log(f"model {model}  thought level: {entry['thoughtLevel'] or 'model default'}  pool: {len(entry['slots'])}")
+        for s in entry["slots"]:
+            log(f"  {s['profile']}: {s['providerId']} ({s['providerName']})")
+        if args.model:
+            in_pool = {s["providerId"] for s in entry["slots"]}
+            for p in providers:
+                if p["providerId"] not in in_pool:
+                    log(f"  skipped: {p['providerId']} ({model} not enabled)")
+    if kept:
+        log(f"unchanged: {', '.join(sorted(kept))}")
     if changed:
         log(f"written: {', '.join(changed)} ({agents_dir})")
-    if removed_profiles:
-        log(f"removed stale: {', '.join(removed_profiles)}")
-    if not new_slots:
-        log("warning: no OpenCode Go providers matched; no profiles written")
+    if removed:
+        log(f"removed stale: {', '.join(removed)}")
     return 0
 
 
 def cmd_status(args):
     state = load_state(args.state)
-    slots = state.get("slots", [])
-    log(f"model: {state.get('modelId', DEFAULT_MODEL)}")
-    log(f"thought level: {state.get('thoughtLevel') or '(model default)'}")
-    log(f"cursor: {state.get('cursor', 0)}")
-    log(f"pool: {len(slots)}")
-    for i, s in enumerate(slots):
-        mark = "*" if i == (state.get("cursor", 0) % len(slots)) else " " if slots else ""
-        log(f"{mark} {s.get('profile')}: {s.get('providerId')} ({s.get('providerName')}) {s.get('modelId')}")
+    if not state["models"]:
+        log("no models synced; run `sync`")
+        return 0
+    for model, entry in state["models"].items():
+        slots = entry["slots"]
+        level = entry["thoughtLevel"] or "model default"
+        log(f"model {model}  thought level: {level}  pool: {len(slots)}")
+        for i, s in enumerate(slots):
+            mark = "*" if i == entry["cursor"] % len(slots) else " "
+            log(f"{mark} {s['profile']}: {s['providerId']} ({s['providerName']})")
     return 0
 
 
 def cmd_next(args):
     state = load_state(args.state)
-    slots = state.get("slots", [])
-    if not slots:
-        raise SystemExit("error: pool is empty; run `sync` first")
-    cursor = state.get("cursor", 0) % len(slots)
-    picks = []
-    for _ in range(args.count):
-        picks.append(slots[cursor])
-        cursor = (cursor + 1) % len(slots)
-    state["cursor"] = cursor
+    model = args.model or default_model(state)
+    entry = state["models"].get(model)
+    if not entry or not entry["slots"]:
+        raise SystemExit(f"error: no pool for {model}; run `sync --model {model}` first")
+    slots = entry["slots"]
+    each = str(args.count).lower() == "each"
+    try:
+        count = len(slots) if each else int(args.count)
+    except ValueError:
+        raise SystemExit("error: count must be a number or 'each'")
+    if count < 1:
+        raise SystemExit("error: count must be at least 1")
+
+    usage_col = {s["providerId"]: "round-robin" for s in slots}
+    if args.by == "usage":
+        cache = state["usageCache"]
+        usage = fetch_usage_map(provider_api_keys(args.provider_config),
+                                [s["providerId"] for s in slots], cache, args.refresh)
+        tiers = rank_slots(slots, usage, state["picked"], args.reserve)
+        usable = [s for tier, s in tiers if tier < 3]
+        if not usable:
+            resets = ", ".join(
+                f"{s['profile']} at {earliest_reset(usage[s['providerId']]['windows'])}" for _, s in tiers
+            )
+            raise SystemExit(f"error: every account offering {model} is rate-limited (resets: {resets})")
+        ranked = usable
+        for s in slots:
+            info = usage.get(s["providerId"]) or {}
+            if info.get("windows"):
+                usage_col[s["providerId"]] = "used " + " ".join(
+                    f"{win[0]}={fmt_pct(info['windows'][win].get('percent'))}" for win in USAGE_WINDOWS
+                )
+            else:
+                usage_col[s["providerId"]] = "usage unknown"
+                note(f"{s['profile']}: usage unknown ({info.get('error', 'no data')}); "
+                     "used after the accounts whose usage is known to be healthy")
+        for tier, s in tiers:
+            if tier == 3:
+                note(f"{s['profile']}: skipped, rate-limited (resets at {earliest_reset(usage[s['providerId']]['windows'])})")
+            elif tier == 2:
+                note(f"{s['profile']}: low on allowance ({usage_col[s['providerId']]})")
+        if tiers[0][0] == 2:
+            note("every account with known usage is low on allowance; picking the least used")
+        picks = ranked if each else [ranked[i % len(ranked)] for i in range(count)]
+        for s in picks:
+            state["pickSeq"] += 1
+            state["picked"][s["providerId"]] = state["pickSeq"]
+    else:
+        cursor = entry["cursor"] % len(slots)
+        picks = [slots[(cursor + i) % len(slots)] for i in range(len(slots) if each else count)]
+        entry["cursor"] = (cursor + len(picks)) % len(slots)
+
     save_state(args.state, state)
     for s in picks:
-        log(f"{s['profile']}\t{s['providerId']}\t{s['modelId']}\t{s['providerName']}")
+        log(f"{s['profile']}\t{s['providerId']}\t{s.get('modelId') or model}\t{s.get('providerName') or s['providerId']}\t"
+            f"{usage_col[s['providerId']]}")
     return 0
 
 
 def cmd_usage(args):
     state = load_state(args.state)
-    slots = state.get("slots", [])
     keys = provider_api_keys(args.provider_config)
-    providers = []
-    seen = set()
-    for s in slots:
-        pid = s.get("providerId")
-        if pid and pid not in seen:
-            seen.add(pid)
-            providers.append((pid, s.get("providerName") or pid, s.get("profile") or ""))
-    for pid in keys:
-        if pid not in seen:
-            seen.add(pid)
-            providers.append((pid, pid, ""))
-    if not providers:
+    names, profiles = {}, {}
+    for entry in state["models"].values():
+        for s in entry["slots"]:
+            pid = s["providerId"]
+            names.setdefault(pid, s.get("providerName") or pid)
+            profiles.setdefault(pid, []).append(s["profile"])
+    slot_of = state["slotOf"]
+    pids = sorted(set(names) | set(slot_of) | set(keys), key=lambda p: (slot_of.get(p, 10 ** 6), p))
+    if not pids:
         raise SystemExit("error: no OpenCode Go providers found; run `sync` first")
 
     results = []
-    for pid, name, profile in providers:
+    for pid in pids:
+        base = {"providerId": pid, "providerName": names.get(pid) or pid,
+                "slot": slot_of.get(pid), "profiles": profiles.get(pid, [])}
         key = keys.get(pid)
         if not key:
-            results.append({"providerId": pid, "providerName": name, "profile": profile,
-                            "error": "no apiKey in provider config"})
+            results.append({**base, "error": "no apiKey in provider config"})
             continue
         status, payload = fetch_usage(key)
         if status != 200 or not isinstance(payload, dict):
-            results.append({"providerId": pid, "providerName": name, "profile": profile,
-                            "error": str(payload)})
+            results.append({**base, "error": str(payload)})
             continue
-        usage = payload.get("usage") or {}
-        windows = {}
-        for win in USAGE_WINDOWS:
-            w = usage.get(win) or {}
-            windows[win] = {
-                "status": w.get("status"),
-                "percent": w.get("percent"),
-                "resetsAt": w.get("resetsAt"),
-            }
-        results.append({"providerId": pid, "providerName": name, "profile": profile,
-                        "usage": windows})
+        results.append({**base, "usage": parse_windows(payload)})
 
     if args.json:
         log(json.dumps(results, ensure_ascii=False, indent=2))
         return 0
 
     for r in results:
-        tag = f"{r['profile']} " if r.get("profile") else ""
+        tag = f"slot {r['slot']}  " if r.get("slot") else ""
         log(f"{tag}{r['providerId']} ({r['providerName']})")
         if r.get("error"):
             log(f"  error: {r['error']}")
@@ -443,18 +675,27 @@ def build_parser():
     p.add_argument("--state", default=str(DEFAULT_STATE))
     sub = p.add_subparsers(dest="command", required=True)
 
-    s = sub.add_parser("sync", help="discover OpenCode Go providers and write agent profiles")
+    s = sub.add_parser("sync", help="(re)build agent profiles for every enabled model, or just --model")
     s.add_argument("--model", default=None,
-                   help=f"model to pin (default: the previous sync's model, else {DEFAULT_MODEL})")
+                   help="only sync this model (default: every model enabled on an OpenCode Go provider)")
     s.add_argument("--thought-level", default=None,
-                   help="reasoning level (e.g. high); default: the previous sync's value; 'none' removes it")
+                   help="reasoning level for --model (e.g. high); remembered; 'none' removes it")
 
-    sub.add_parser("status", help="show current model, thought level, pool slots and cursor")
+    sub.add_parser("status", help="show every model's profiles, thought level and round-robin cursor")
 
-    n = sub.add_parser("next", help="pick next N profiles round-robin and advance cursor")
-    n.add_argument("count", nargs="?", type=int, default=1)
+    n = sub.add_parser("next", help="pick profiles for a model: most allowance left first (default) or round-robin")
+    n.add_argument("count", nargs="?", default="1",
+                   help="number of picks, or 'each' for one per account that is not rate-limited")
+    n.add_argument("--model", default=None,
+                   help=f"model to pick for (default: {DEFAULT_MODEL}, or the only synced model)")
+    n.add_argument("--by", choices=("usage", "rr"), default="usage",
+                   help="usage: rank by allowance left in the rolling/weekly/monthly windows; rr: round-robin")
+    n.add_argument("--reserve", type=float, default=DEFAULT_RESERVE,
+                   help=f"percent that must be left in every window to be a first-choice pick (default {DEFAULT_RESERVE})")
+    n.add_argument("--refresh", action="store_true",
+                   help=f"do not reuse usage fetched in the last {USAGE_CACHE_TTL} seconds")
 
-    u = sub.add_parser("usage", help="fetch OpenCode Go usage limits for each provider's API key")
+    u = sub.add_parser("usage", help="fetch OpenCode Go usage limits for each account's API key")
     u.add_argument("--json", action="store_true", help="print raw JSON results")
     return p
 

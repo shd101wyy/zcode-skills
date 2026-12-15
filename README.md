@@ -4,7 +4,7 @@ Personal collection of skills for [ZCode](https://zcode.z.ai).
 
 | Skill | What it does |
 |---|---|
-| [`opencode-go-pool`](skills/opencode-go-pool/SKILL.md) | Run subagents pinned to each OpenCode Go provider/account — one user-scope agent profile per provider, round-robin `next`, `sync` to rescan providers. |
+| [`opencode-go-pool`](skills/opencode-go-pool/SKILL.md) | Run subagents pinned to each OpenCode Go provider/account and model — one user-scope agent profile per model and provider, `next` picks the account with the most allowance left, `sync` to rescan providers and models. |
 
 ## Layout
 
@@ -29,16 +29,17 @@ Then, from a terminal (or just ask the agent on that machine to do this):
 git clone https://github.com/shd101wyy/zcode-skills.git ~/Workspace/zcode-skills
 cd ~/Workspace/zcode-skills
 ./install.sh                                   # link skills into ~/.zcode/skills
-python3 -I skills/opencode-go-pool/scripts/opencode_go_pool.py sync --thought-level high
+python3 -I skills/opencode-go-pool/scripts/opencode_go_pool.py sync
+python3 -I skills/opencode-go-pool/scripts/opencode_go_pool.py sync --model deepseek-v4.1-flash --thought-level high   # optional
 ```
 
 On Windows PowerShell use `powershell -ExecutionPolicy Bypass -File .\install.ps1` and `python -I ...` instead. If `./install.sh` is not executable after cloning, run `bash install.sh`.
 
-After that: **open a new ZCode session** (ZCode scans skills at session start), and the agent profiles (`oc-go-1`, `oc-go-2`, ...) appear in the session's agent list from the next turn. Then ask:
+After that: **open a new ZCode session** (ZCode scans skills at session start), and the agent profiles (`oc-go-deepseek-v4.1-flash-1`, `oc-go-muse-ember-1.1-free-2`, ...) appear in the session's agent list from the next turn. Then ask:
 
 > Use the opencode-go-pool skill to spawn one deepseek-v4.1-flash subagent from each OpenCode Go provider and ask them what time it is.
 
-If the new machine has no OpenCode Go providers configured yet, `sync` reports `pool: 0 provider(s)` — configure the providers in ZCode first, then re-run `sync`.
+If the new machine has no OpenCode Go providers configured yet, `sync` warns that no profiles were written — configure the providers in ZCode and enable a model for each, then re-run `sync`.
 
 ## Install a skill
 
@@ -110,34 +111,37 @@ Some skills read configuration or generate files. Install the prerequisites and 
 Prerequisites:
 
 - **Python 3** on `PATH` (the helper script is stdlib-only; use `python3` on macOS/Linux, `python` on Windows).
-- At least one **enabled OpenCode Go provider** in ZCode with the chosen model (default `deepseek-v4.1-flash`) enabled/listed. Providers are configured in **Settings → Providers** and read from `~/.zcode/v2/provider_config.json`.
+- At least one **enabled OpenCode Go provider** in ZCode with a model enabled for it. Providers and their models are configured in **Settings → Providers** and read from `~/.zcode/v2/provider_config.json`.
 - The path `~/.zcode/agents/` is ZCode's user-scope subagent profile directory (created automatically by `sync` if missing).
 
-Configure / refresh the pool after adding or removing an OpenCode Go account:
+Build or refresh the profiles after enabling or disabling a model or an OpenCode Go account:
 
 ```bash
-python3 -I <skill-dir>/scripts/opencode_go_pool.py sync --thought-level high
+python3 -I <skill-dir>/scripts/opencode_go_pool.py sync
 ```
 
-This discovers every enabled OpenCode Go provider that exposes the model and writes one user-scope agent profile per provider:
+This discovers every model that is enabled on at least one OpenCode Go provider and writes one user-scope agent profile per provider that offers it. A model counts as enabled when it is in the provider's `personalModelIds` or has a model rule with `enabled: true`:
 
-| Profile | Model |
+| Profile | Provider / model |
 |---|---|
-| `~/.zcode/agents/oc-go-1.md` | `<provider-1>/deepseek-v4.1-flash` |
-| `~/.zcode/agents/oc-go-2.md` | `<provider-2>/deepseek-v4.1-flash` |
+| `~/.zcode/agents/oc-go-deepseek-v4.1-flash-1.md` | `<provider-1>/deepseek-v4.1-flash` |
+| `~/.zcode/agents/oc-go-deepseek-v4.1-flash-2.md` | `<provider-2>/deepseek-v4.1-flash` |
+| `~/.zcode/agents/oc-go-muse-ember-1.1-free-1.md` | `<provider-1>/muse-ember-1.1-free` |
 | ... | ... |
 
-The profile's frontmatter pins the provider/model (`model: <providerId>/deepseek-v4.1-flash`) — ZCode's `Agent` tool has no per-call model parameter, so this is the only way to make a subagent run on a specific OpenCode Go account. Profiles are marked `managed-by: opencode-go-pool`: stale managed profiles are removed when a provider disappears, and `sync` refuses to overwrite an `oc-go-<N>.md` it didn't write.
+The profile's frontmatter pins the provider/model (`model: <providerId>/<model>`) — ZCode's `Agent` tool has no per-call model parameter, so this is the only way to make a subagent run on a specific OpenCode Go account. Profiles are marked `managed-by: opencode-go-pool`: stale managed profiles are removed when a provider or model disappears, and `sync` refuses to overwrite an `oc-go-*.md` it didn't write.
 
-Pool slots, the round-robin cursor and the last `--model` / `--thought-level` are persisted in `~/.zcode/cli/opencode-go-pool/state.json` (outside the skill directory). Omit either flag to reuse the previous value; pass `--thought-level none` to drop the level.
+Profiles, the per-model thought level and the round-robin cursor are persisted in `~/.zcode/cli/opencode-go-pool/state.json` (outside the skill directory).
 
-To switch the pool to another model, enable it for each OpenCode Go provider in **Settings → Providers**, then run `sync --model <model>`. If no enabled provider offers it, `sync` fails and leaves the pool unchanged. Slot numbers belong to the provider and persist in `state.json`, so `oc-go-1` keeps meaning the same account across model switches.
+To use another model, enable it for each OpenCode Go provider in **Settings → Providers** and run `sync` (or `sync --model <model>` for just that model). If no enabled provider offers it, `sync --model` fails, lists the enabled models and leaves everything unchanged. The thought level is per model and defaults to the model's own default: `sync --model <model> --thought-level high` sets it for that model (`none` removes it). Slot numbers belong to the provider, so `-1` is the same account in every model.
 
 Useful script options:
 
 ```bash
 python3 -I <skill-dir>/scripts/opencode_go_pool.py status
-python3 -I <skill-dir>/scripts/opencode_go_pool.py next 2
+python3 -I <skill-dir>/scripts/opencode_go_pool.py next 2                                  # 2 picks for the default model, most allowance left first
+python3 -I <skill-dir>/scripts/opencode_go_pool.py next each --model muse-ember-1.1-free  # one per account that is not rate-limited
+python3 -I <skill-dir>/scripts/opencode_go_pool.py next 1 --by rr                         # plain round-robin
 python3 -I <skill-dir>/scripts/opencode_go_pool.py usage            # per-account usage limits
 python3 -I <skill-dir>/scripts/opencode_go_pool.py usage --json
 python3 -I <skill-dir>/scripts/opencode_go_pool.py sync --model deepseek-v4.1-flash --thought-level high
@@ -148,7 +152,7 @@ python3 -I <skill-dir>/scripts/opencode_go_pool.py --provider-config <path> --ag
 `usage` prints each OpenCode Go account's limits from `https://opencode.ai/inference/go/v1/usage` (keyed by the API key already in `provider_config.json`; the key is never printed):
 
 ```
-oc-go-1 opencode-go-responses (OpenCode Go (Responses))
+slot 1  opencode-go-responses (OpenCode Go (Responses))
   rolling    1% used  status=ok  resetsAt=2026-12-15T17:22:16.000Z
   weekly    30% used  status=ok  resetsAt=2026-12-21T00:00:00.000Z
   monthly   29% used  status=ok  resetsAt=2027-01-09T05:58:53.000Z
@@ -156,7 +160,9 @@ oc-go-1 opencode-go-responses (OpenCode Go (Responses))
 
 `percent` is **used** (0–100). `rolling` is the 5-hour window (20% of the monthly allowance), `weekly` resets Monday 00:00 UTC (50%), `monthly` is the full allowance. `status=rate-limited` means that window is exhausted.
 
-**Timing rule:** ZCode snapshots agent profiles at the start of a turn. If `sync` created a *new* profile during the current turn, it becomes selectable from the next turn (send any message, e.g. "continue"), then spawn. Profiles that already existed are selectable immediately in a new session. A `sync --model` switch rewrites existing profiles; this turn's snapshot was taken before the rewrite, so spawn from the next turn there too.
+`next` ranks accounts with these numbers. Rate-limited accounts are never picked. Among the rest, the account with the most left in its tightest window goes first (ties: most monthly left, then weekly), so no window is run into the ground while another account has room. An account with less than 5% left in any window (`--reserve`) is only used when nothing healthier exists, and an account whose usage can't be read (for example a rejected key) comes between the two. If no usage can be read at all, `next` falls back to rotating by least-recently-used; `--by rr` is always plain round-robin.
+
+**Timing rule:** ZCode snapshots agent profiles at the start of a turn. If `sync` created a *new* profile during the current turn, it becomes selectable from the next turn (send any message, e.g. "continue"), then spawn. Profiles that already existed are selectable immediately in a new session.
 
 ## Use
 
@@ -168,22 +174,20 @@ In a ZCode session, ask the agent:
 
 What the agent does:
 
-1. Reads the available agent types (or runs `... opencode_go_pool.py status`).
-2. Runs `... opencode_go_pool.py next <N>` to pick `N` slots round-robin (for "each provider", `N` = pool size) and advances the cursor in `state.json`.
-3. Spawns one `Agent` call per slot in a single message, with `subagent_type` set to the profile name (`oc-go-1`, `oc-go-2`, ...).
+1. Reads the available agent types (or runs `... opencode_go_pool.py status`) to see which models have profiles.
+2. Runs `... opencode_go_pool.py next each` to pick one account per provider — most allowance left first, skipping any that are rate-limited.
+3. Spawns one `Agent` call per pick in a single message, with `subagent_type` set to the profile name (`oc-go-deepseek-v4.1-flash-1`, ...).
 4. Reports each subagent's answer plus which provider it ran on.
 
-Round-robin across turns:
+Several models in one request (enable each model for every OpenCode Go provider in **Settings → Providers** first, then `sync`):
 
-> Use the opencode-go-pool skill to spawn the next 2 subagents from the pool and ask them what time it is.
+> Use the opencode-go-pool skill to spawn subagents of model deepseek-v4.1-flash or muse-ember-1.1-free depending on the difficulty of the task — hard tasks go to deepseek. Tasks: ...
 
-Skip `next` when you just want one per provider and the profiles are already listed: the agent can use `oc-go-1`, `oc-go-2`, ... directly.
+The agent classifies each task, runs `next <N> --model <model>` once per model, and spawns. All models coexist: each has its own profiles, one per provider.
 
-Another model (enable it for each OpenCode Go provider in **Settings → Providers** first):
+Across turns:
 
-> Use the opencode-go-pool skill to switch the pool to grok-4.7, then spawn one subagent from each OpenCode Go provider and ask them what time it is.
-
-The agent runs `sync --model grok-4.7`, which rewrites every `oc-go-<N>` profile to that model — there is one pool, so the previous model is no longer available from it — and spawns from the next turn.
+> Use the opencode-go-pool skill to spawn the next 2 subagents from the pool on muse-ember-1.1-free and ask them what time it is.
 
 Verify which provider a subagent actually used (ZCode session DB, read-only):
 
