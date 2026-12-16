@@ -68,7 +68,7 @@ USAGE_WINDOWS = ("rolling", "weekly", "monthly")
 USAGE_CACHE_TTL = 60  # seconds an account's usage result (success or failure) is reused, whatever asks for it
 RATE_LIMIT_BACKOFF = 600  # seconds to hold a result after the endpoint answered HTTP 429
 DEFAULT_RESERVE = 5  # percent that must be left in every window to be a first-choice pick
-DEFAULT_TOLERANCE = 5  # percent: accounts this close to the fullest one take turns rather than one being picked every time
+DEFAULT_TOLERANCE = 10  # percent: accounts this close to the fullest one take turns rather than one being picked every time
 LOCK_TIMEOUT = 30  # seconds to wait for another sync / next / usage to release the state lock
 
 SYSTEM_PROMPT = """You are a general-purpose subagent running on the OpenCode Go provider pool.

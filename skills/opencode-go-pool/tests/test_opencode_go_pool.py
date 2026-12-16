@@ -450,20 +450,20 @@ class RankingTests(PoolTestCase):
         self.set_usage(a=(200, payload(10, 10, 10)), b=(200, payload(13, 13, 13)))
         self.assertEqual([self.next(env, "1")[0][0] for _ in range(4)], [P1, P2, P1, P2])
 
-    def test_accounts_exactly_tolerance_apart_count_as_similar(self):
+    def test_accounts_ten_points_apart_take_turns_by_default(self):
         env = self.synced()
-        self.set_usage(a=(200, payload(10, 10, 10)), b=(200, payload(15, 15, 15)))
+        self.set_usage(a=(200, payload(10, 10, 10)), b=(200, payload(20, 20, 20)))
         self.assertEqual([self.next(env, "1")[0][0] for _ in range(2)], [P1, P2])
 
     def test_an_account_with_clearly_more_room_still_goes_first(self):
         env = self.synced()
-        self.set_usage(a=(200, payload(10, 10, 10)), b=(200, payload(16, 16, 16)))
+        self.set_usage(a=(200, payload(10, 10, 10)), b=(200, payload(21, 21, 21)))  # 11 points apart
         self.assertEqual([self.next(env, "1")[0][0] for _ in range(3)], [P1, P1, P1])
 
     def test_tolerance_decides_what_counts_as_similar(self):
         env = self.synced()
-        self.set_usage(a=(200, payload(10, 10, 10)), b=(200, payload(16, 16, 16)))
-        self.assertEqual([self.next(env, "1", "--tolerance", "10")[0][0] for _ in range(2)], [P1, P2])
+        self.set_usage(a=(200, payload(10, 10, 10)), b=(200, payload(21, 21, 21)))
+        self.assertEqual([self.next(env, "1", "--tolerance", "15")[0][0] for _ in range(2)], [P1, P2])
         env = self.synced()
         self.set_usage(a=(200, payload(10, 10, 10)), b=(200, payload(13, 13, 13)))
         self.assertEqual([self.next(env, "1", "--tolerance", "0")[0][0] for _ in range(3)], [P1, P1, P1])
