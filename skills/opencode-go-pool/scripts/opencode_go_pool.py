@@ -10,8 +10,9 @@ specific OpenCode Go account.
 
 `sync` (re)builds the profiles: plain `sync` covers every enabled model,
 `sync --model X` only X. `next` picks profiles for one model, by default
-the accounts with the most allowance left across the rolling / weekly /
-monthly usage windows (`--by rr` is plain round-robin). `usage` shows each
+the account with the most allowance left across the rolling / weekly /
+monthly usage windows, with accounts that are about as full taking turns
+(`--by rr` is plain round-robin). `usage` shows each
 account's windows. Slots, cursors and settings live in
 ~/.zcode/cli/opencode-go-pool/state.json; every command holds a lock next
 to that file from load to save, so concurrent runs don't overwrite each other.
@@ -67,6 +68,7 @@ USAGE_WINDOWS = ("rolling", "weekly", "monthly")
 USAGE_CACHE_TTL = 60  # seconds an account's usage result (success or failure) is reused, whatever asks for it
 RATE_LIMIT_BACKOFF = 600  # seconds to hold a result after the endpoint answered HTTP 429
 DEFAULT_RESERVE = 5  # percent that must be left in every window to be a first-choice pick
+DEFAULT_TOLERANCE = 5  # percent: accounts this close to the fullest one take turns rather than one being picked every time
 LOCK_TIMEOUT = 30  # seconds to wait for another sync / next / usage to release the state lock
 
 SYSTEM_PROMPT = """You are a general-purpose subagent running on the OpenCode Go provider pool.
@@ -610,7 +612,7 @@ def fmt_pct(value):
     return f"{value}%"
 
 
-def rank_slots(slots, usage, picked, reserve):
+def rank_slots(slots, usage, picked, reserve, tolerance):
     """Order accounts for picking. Returns [(tier, slot)], best first.
 
     tier 0: usage known and every window has at least `reserve` percent left
@@ -618,24 +620,37 @@ def rank_slots(slots, usage, picked, reserve):
     tier 2: usage known but some window is nearly exhausted
     tier 3: rate-limited in some window; only reported, never picked
 
-    Within a tier the account with the most left in its tightest window goes
-    first (ties: most monthly left, then weekly, then least recently picked),
-    so no window is run into the ground while another account has room.
+    Within tiers 0 and 2 the account with the most left in its tightest window
+    goes first, so no window is run into the ground while another account has
+    room. Accounts with about as much left as that one (within `tolerance`
+    points) count as equally full and take turns, least recently picked first.
+    Usage is reported in whole percents and lags behind running subagents, so
+    without this the least used of a few similar accounts would be picked every
+    time until its numbers moved past the others.
     """
+    left_of = {}  # providerId -> percent left per window, for accounts that can be picked
+    for s in slots:
+        windows = (usage.get(s["providerId"]) or {}).get("windows")
+        left = usage_left(windows) if windows and not is_limited(windows) else None
+        if left is not None:
+            left_of[s["providerId"]] = left
+    fullest = {}  # tier -> the most left in its tightest window
+    for left in left_of.values():
+        tier = 0 if min(left.values()) >= reserve else 2
+        fullest[tier] = max(fullest.get(tier, 0.0), min(left.values()))
+
     def key(slot):
         pid = slot["providerId"]
         tail = (picked.get(pid, 0), slot.get("slot") or 0)
-        windows = (usage.get(pid) or {}).get("windows")
-        if not windows:
-            return (1, 0.0, 0.0, 0.0) + tail
-        if is_limited(windows):
-            return (3, 0.0, 0.0, 0.0) + tail
-        left = usage_left(windows)
+        left = left_of.get(pid)
         if left is None:
-            return (1, 0.0, 0.0, 0.0) + tail
+            windows = (usage.get(pid) or {}).get("windows")
+            return (3 if windows and is_limited(windows) else 1, 0, 0, 0.0, 0.0, 0.0) + tail
         head = min(left.values())
         tier = 0 if head >= reserve else 2
-        return (tier, -head, -left["monthly"], -left["weekly"]) + tail
+        similar = head >= fullest[tier] - tolerance
+        return (tier, 0 if similar else 1, picked.get(pid, 0) if similar else 0,
+                -head, -left["monthly"], -left["weekly"]) + tail
 
     ranked = sorted(((key(s), s) for s in slots), key=lambda pair: pair[0])
     return [(k[0], s) for k, s in ranked]
@@ -826,7 +841,7 @@ def cmd_next(args):
         cache = state["usageCache"]
         usage = fetch_usage_map(provider_api_keys(args.provider_config),
                                 [s["providerId"] for s in slots], cache, args.refresh)
-        tiers = rank_slots(slots, usage, state["picked"], args.reserve)
+        tiers = rank_slots(slots, usage, state["picked"], args.reserve, args.tolerance)
         usable = [s for tier, s in tiers if tier < 3]
         if not usable:
             resets = ", ".join(
@@ -938,6 +953,9 @@ def build_parser():
                    help="usage: rank by allowance left in the rolling/weekly/monthly windows; rr: round-robin")
     n.add_argument("--reserve", type=float, default=DEFAULT_RESERVE,
                    help=f"percent that must be left in every window to be a first-choice pick (default {DEFAULT_RESERVE})")
+    n.add_argument("--tolerance", type=float, default=DEFAULT_TOLERANCE,
+                   help=f"accounts whose tightest window has within this many percent of the most left take turns "
+                        f"(default {DEFAULT_TOLERANCE}; 0 means only exactly equal usage does)")
     n.add_argument("--refresh", action="store_true",
                    help=f"do not reuse usage fetched in the last {USAGE_CACHE_TTL} seconds")
 

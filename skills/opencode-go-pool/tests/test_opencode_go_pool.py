@@ -443,6 +443,45 @@ class RankingTests(PoolTestCase):
         seq = self.next(env, "1")[0] + self.next(env, "1")[0] + self.next(env, "1")[0]
         self.assertEqual(seq, [P1, P2, P1])
 
+    # Usage comes in whole percents and lags behind running subagents, so without the
+    # tolerance the least used of a few similar accounts would be picked every time.
+    def test_similar_usage_takes_turns_instead_of_using_one_account_only(self):
+        env = self.synced()
+        self.set_usage(a=(200, payload(10, 10, 10)), b=(200, payload(13, 13, 13)))
+        self.assertEqual([self.next(env, "1")[0][0] for _ in range(4)], [P1, P2, P1, P2])
+
+    def test_accounts_exactly_tolerance_apart_count_as_similar(self):
+        env = self.synced()
+        self.set_usage(a=(200, payload(10, 10, 10)), b=(200, payload(15, 15, 15)))
+        self.assertEqual([self.next(env, "1")[0][0] for _ in range(2)], [P1, P2])
+
+    def test_an_account_with_clearly_more_room_still_goes_first(self):
+        env = self.synced()
+        self.set_usage(a=(200, payload(10, 10, 10)), b=(200, payload(16, 16, 16)))
+        self.assertEqual([self.next(env, "1")[0][0] for _ in range(3)], [P1, P1, P1])
+
+    def test_tolerance_decides_what_counts_as_similar(self):
+        env = self.synced()
+        self.set_usage(a=(200, payload(10, 10, 10)), b=(200, payload(16, 16, 16)))
+        self.assertEqual([self.next(env, "1", "--tolerance", "10")[0][0] for _ in range(2)], [P1, P2])
+        env = self.synced()
+        self.set_usage(a=(200, payload(10, 10, 10)), b=(200, payload(13, 13, 13)))
+        self.assertEqual([self.next(env, "1", "--tolerance", "0")[0][0] for _ in range(3)], [P1, P1, P1])
+
+    def test_nearly_exhausted_accounts_also_take_turns(self):
+        env = self.synced()
+        self.set_usage(a=(200, payload(96, 10, 10)), b=(200, payload(97, 10, 10)))  # 4% and 3% left this rolling window
+        self.assertEqual([self.next(env, "1")[0][0] for _ in range(3)], [P1, P2, P1])
+
+    def test_a_less_full_account_waits_until_the_others_have_caught_up(self):
+        c = ("opencode-go-c", "C", [DS], [DS], [GK], "key-c")
+        env = self.synced((A, B, c))
+        self.set_usage(a=(200, payload(10, 10, 10)), b=(200, payload(12, 12, 12)))
+        FAKE["key-c"] = (200, payload(30, 30, 30))
+        self.assertEqual([self.next(env, "1")[0][0] for _ in range(4)], [P1, P2, P1, P2])  # C has clearly less room, so it waits
+        self.set_usage(a=(200, payload(26, 26, 26)), b=(200, payload(27, 27, 27)))
+        self.assertEqual(self.next(env, "3", "--refresh")[0], ["oc-go-deepseek-v4.1-flash-3", P1, P2])  # C's turn first
+
     def test_recency_memory_spans_models(self):
         env = self.synced()
         self.set_usage(a=(200, payload(10, 10, 10)), b=(200, payload(10, 10, 10)))

@@ -40,11 +40,11 @@ State (slots, cursors, per-model thought level) lives outside the skill, in `~/.
 `next` reads each account's usage from OpenCode Go. All models on an account share one allowance, split into three windows: `rolling` (5 hours, 20% of the monthly allowance), `weekly` (50%, resets Monday 00:00 UTC) and `monthly` (the full allowance).
 
 1. **Rate-limited** in any window: never picked.
-2. **Healthy** — at least `--reserve` percent (default 5) left in *every* window. The account with the most left in its tightest window goes first, so no window is run into the ground while another account has room. Ties go to the most monthly left, then weekly.
+2. **Healthy** — at least `--reserve` percent (default 5) left in *every* window. The account with the most left in its tightest window goes first, so no window is run into the ground while another account has room. Accounts within `--tolerance` points (default 5) of it count as equally full and take turns with it.
 3. **Usage unknown** (no API key, or the usage request failed for that account). Used after the healthy ones and before the nearly exhausted ones.
 4. **Nearly exhausted** — under the reserve in some window. Used only when nothing healthier is left, least used first.
 
-Accounts with equal usage alternate: least recently picked first, across models. Usage is read when `next` runs, so it can't see subagents that are still running — for a batch, prefer one `next each` (or one `next <N>`) over many `next 1` calls. If no usage can be read at all (offline), `next` rotates by least-recently-used; `--by rr` is always plain round-robin.
+Accounts with about the same allowance left take turns, least recently picked first, across models: within a tier, those within the tolerance of the fullest account go in that order. So a few similar accounts all get used instead of only the least used one — usage is reported in whole percents and lags behind running subagents, so without this one point of difference would give every pick to the same account. Usage is read when `next` runs, so it can't see subagents that are still running — for a batch, prefer one `next each` (or one `next <N>`) over many `next 1` calls. If no usage can be read at all (offline), `next` rotates by least-recently-used; `--by rr` is always plain round-robin.
 
 ## When something changed (sync)
 
@@ -71,7 +71,7 @@ Agent profiles are snapshotted at the **start of a turn**. If `sync` just create
 
 - `sync [--model <model>] [--thought-level <level>|none]` — (re)build profiles for every enabled model, or for just `--model`; update state.
 - `status` — show every model's profiles, thought level and round-robin cursor.
-- `next <N|each> [--model <model>] [--by usage|rr] [--reserve <percent>] [--refresh]` — pick profiles for one model, most allowance left first.
+- `next <N|each> [--model <model>] [--by usage|rr] [--reserve <percent>] [--tolerance <percent>] [--refresh]` — pick profiles for one model, most allowance left first; accounts within `--tolerance` points (default 5) of the fullest take turns.
 - `usage [--json]` — for every OpenCode Go provider in the provider config, query OpenCode Go's usage endpoint with its API key: `rolling`, `weekly`, `monthly` with `percent` **used** (0–100), `status` (`ok` or `rate-limited`) and `resetsAt` (ISO 8601). Use it when the user asks which account has headroom or how much quota is left.
 
 Global options: `--provider-config <path>`, `--agents-dir <path>`, `--state <path>`.
