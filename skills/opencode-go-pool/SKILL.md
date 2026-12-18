@@ -37,14 +37,14 @@ State (slots, cursors, per-model thought level) lives outside the skill, in `~/.
 
 ## How accounts are ranked
 
-`next` reads each account's usage from OpenCode Go. All models on an account share one allowance, split into three windows: `rolling` (5 hours, 20% of the monthly allowance), `weekly` (50%, resets Monday 00:00 UTC) and `monthly` (the full allowance).
+`next` reads each account's usage from OpenCode Go. All models on an account share one allowance, split into three windows: `rolling` (5 hours, 20% of the monthly allowance), `weekly` (50%, resets Monday 00:00 UTC) and `monthly` (the full allowance). Because the windows hold different shares of the allowance, remaining percents are compared as **monthly-equivalent points**: rolling counts ×0.20 (max 20), weekly ×0.50 (max 50), monthly ×1.0 (max 100). An account's capacity is the least left in its tightest window in those points. Without the weighting, a well-used weekly or monthly window would look worse than an equally tight rolling window, and a fresh account would take every pick.
 
 1. **Rate-limited** in any window: never picked.
-2. **Healthy** — at least `--reserve` percent (default 5) left in *every* window. The account with the most left in its tightest window goes first, so no window is run into the ground while another account has room. Accounts within `--tolerance` points (default 10) of it count as equally full and take turns with it.
-3. **Usage unknown** (no API key, or the usage request failed for that account). Used after the healthy ones and before the nearly exhausted ones.
+2. **Healthy** — at least `--reserve` monthly-equivalent points (default 5) left in *every* window. The account with the most capacity (most left in its tightest window) goes first, so no window is run into the ground while another account has room. Accounts within `--tolerance` points (default 2, i.e. 10% of a rolling window) of that capacity count as equally full and take turns with it.
+3. **Usage unknown** (no API key, the usage request failed). Used after the healthy ones and before the nearly exhausted ones.
 4. **Nearly exhausted** — under the reserve in some window. Used only when nothing healthier is left, least used first.
 
-Accounts with about the same allowance left take turns, least recently picked first, across models: within a tier, those within the tolerance of the fullest account go in that order. So a few similar accounts all get used instead of only the least used one — usage is reported in whole percents and lags behind running subagents, so without this one point of difference would give every pick to the same account. Usage is read when `next` runs, so it can't see subagents that are still running — for a batch, prefer one `next each` (or one `next <N>`) over many `next 1` calls. If no usage can be read at all (offline), `next` rotates by least-recently-used; `--by rr` is always plain round-robin.
+Accounts with about the same capacity left take turns, least recently picked first, across models: within a tier, those within the tolerance of the fullest account go in that order. So a few similar accounts all get used instead of only the least used one — usage is reported in whole percents and lags behind running subagents, so without this one point of difference would give every pick to the same account. Usage is read when `next` runs, so it can't see subagents that are still running — for a batch, prefer one `next each` (or one `next <N>`) over many `next 1` calls. If no usage can be read at all (offline), `next` rotates by least-recently-used; `--by rr` is always plain round-robin.
 
 ## When something changed (sync)
 
@@ -71,7 +71,7 @@ Agent profiles are snapshotted at the **start of a turn**. If `sync` just create
 
 - `sync [--model <model>] [--thought-level <level>|none]` — (re)build profiles for every enabled model, or for just `--model`; update state.
 - `status` — show every model's profiles, thought level and round-robin cursor.
-- `next <N|each> [--model <model>] [--by usage|rr] [--reserve <percent>] [--tolerance <percent>] [--refresh]` — pick profiles for one model, most allowance left first; accounts within `--tolerance` points (default 10) of the fullest take turns.
+- `next <N|each> [--model <model>] [--by usage|rr] [--reserve <points>] [--tolerance <points>] [--refresh]` — pick profiles for one model, most allowance left first (in monthly-equivalent points); accounts within `--tolerance` points (default 2) of the fullest take turns.
 - `usage [--json]` — for every OpenCode Go provider in the provider config, query OpenCode Go's usage endpoint with its API key: `rolling`, `weekly`, `monthly` with `percent` **used** (0–100), `status` (`ok` or `rate-limited`) and `resetsAt` (ISO 8601). Use it when the user asks which account has headroom or how much quota is left.
 
 Global options: `--provider-config <path>`, `--agents-dir <path>`, `--state <path>`.

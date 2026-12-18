@@ -67,8 +67,13 @@ HTTP_USER_AGENT = "zcode-skills-opencode-go-pool/1.0"
 USAGE_WINDOWS = ("rolling", "weekly", "monthly")
 USAGE_CACHE_TTL = 60  # seconds an account's usage result (success or failure) is reused, whatever asks for it
 RATE_LIMIT_BACKOFF = 600  # seconds to hold a result after the endpoint answered HTTP 429
-DEFAULT_RESERVE = 5  # percent that must be left in every window to be a first-choice pick
-DEFAULT_TOLERANCE = 10  # percent: accounts this close to the fullest one take turns rather than one being picked every time
+# Rank accounts in a single currency: monthly-equivalent percent points. Each window
+# holds only a share of the monthly allowance (rolling 20%, weekly 50%, monthly 100%),
+# so 50% left in rolling is 10 points, not 50. An account's capacity is the least left
+# in its tightest window, in these points.
+WINDOW_SHARE = {"rolling": 0.20, "weekly": 0.50, "monthly": 1.0}
+DEFAULT_RESERVE = 5  # monthly-equivalent points that must be left in every window to be a first-choice pick
+DEFAULT_TOLERANCE = 2  # monthly-equivalent points: accounts this close to the fullest take turns (2 = 10% of rolling)
 LOCK_TIMEOUT = 30  # seconds to wait for another sync / next / usage to release the state lock
 
 SYSTEM_PROMPT = """You are a general-purpose subagent running on the OpenCode Go provider pool.
@@ -576,13 +581,14 @@ def note_shared_accounts(slots, usage):
 
 
 def usage_left(windows):
-    """Percent left per window, or None when a window has no usable percent."""
+    """Monthly-equivalent percent points left per window (rolling 0-20, weekly 0-50,
+    monthly 0-100), or None when a window has no usable percent."""
     left = {}
     for win in USAGE_WINDOWS:
         pct = to_number((windows.get(win) or {}).get("percent"))
         if pct is None:
             return None
-        left[win] = 100.0 - pct
+        left[win] = (100.0 - pct) * WINDOW_SHARE[win]
     return left
 
 
@@ -615,26 +621,29 @@ def fmt_pct(value):
 def rank_slots(slots, usage, picked, reserve, tolerance):
     """Order accounts for picking. Returns [(tier, slot)], best first.
 
-    tier 0: usage known and every window has at least `reserve` percent left
+    tier 0: usage known and every window has at least `reserve` monthly-equivalent
+            points left
     tier 1: usage unknown (no API key, the usage request failed, or a window has no percent)
     tier 2: usage known but some window is nearly exhausted
     tier 3: rate-limited in some window; only reported, never picked
 
-    Within tiers 0 and 2 the account with the most left in its tightest window
-    goes first, so no window is run into the ground while another account has
-    room. Accounts with about as much left as that one (within `tolerance`
-    points) count as equally full and take turns, least recently picked first.
-    Usage is reported in whole percents and lags behind running subagents, so
-    without this the least used of a few similar accounts would be picked every
+    Windows hold different shares of the monthly allowance, so remaining percents
+    are converted to monthly-equivalent points (see WINDOW_SHARE) before comparing.
+    An account's capacity is the least left in its tightest window. Within tiers 0
+    and 2 the account with the most capacity goes first, so no window is run into
+    the ground while another account has room. Accounts within `tolerance` points
+    of that capacity count as equally full and take turns, least recently picked
+    first. Usage is reported in whole percents and lags behind running subagents,
+    so without this the least used of a few similar accounts would be picked every
     time until its numbers moved past the others.
     """
-    left_of = {}  # providerId -> percent left per window, for accounts that can be picked
+    left_of = {}  # providerId -> monthly-equivalent points left per window, for accounts that can be picked
     for s in slots:
         windows = (usage.get(s["providerId"]) or {}).get("windows")
         left = usage_left(windows) if windows and not is_limited(windows) else None
         if left is not None:
             left_of[s["providerId"]] = left
-    fullest = {}  # tier -> the most left in its tightest window
+    fullest = {}  # tier -> the most capacity (least left in its tightest window, monthly-equivalent)
     for left in left_of.values():
         tier = 0 if min(left.values()) >= reserve else 2
         fullest[tier] = max(fullest.get(tier, 0.0), min(left.values()))
@@ -952,10 +961,13 @@ def build_parser():
     n.add_argument("--by", choices=("usage", "rr"), default="usage",
                    help="usage: rank by allowance left in the rolling/weekly/monthly windows; rr: round-robin")
     n.add_argument("--reserve", type=float, default=DEFAULT_RESERVE,
-                   help=f"percent that must be left in every window to be a first-choice pick (default {DEFAULT_RESERVE})")
+                   help=f"monthly-equivalent points that must be left in every window to be a first-choice pick "
+                        f"(default {DEFAULT_RESERVE}; rolling holds 20%% of the monthly allowance, weekly 50%%, "
+                        f"monthly 100%%)")
     n.add_argument("--tolerance", type=float, default=DEFAULT_TOLERANCE,
-                   help=f"accounts whose tightest window has within this many percent of the most left take turns "
-                        f"(default {DEFAULT_TOLERANCE}; 0 means only exactly equal usage does)")
+                   help=f"accounts whose capacity is within this many monthly-equivalent points of the most left "
+                        f"take turns (default {DEFAULT_TOLERANCE}, 10%% of a rolling window; "
+                        f"0 means only exactly equal usage does)")
     n.add_argument("--refresh", action="store_true",
                    help=f"do not reuse usage fetched in the last {USAGE_CACHE_TTL} seconds")
 

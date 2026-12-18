@@ -372,12 +372,47 @@ class RankingTests(PoolTestCase):
     def test_reserve_decides_what_counts_as_nearly_exhausted(self):
         env = self.synced()
         self.set_usage(a=(200, payload(97, 31, 29)), b=(401, "HTTP 401: Unauthorized"))
-        # 3% left is under the default reserve of 5, so the unknown account goes first...
+        # 3% left in rolling is 0.6 monthly-equivalent points, under the default reserve of 5,
+        # so the unknown account goes first...
         self.assertEqual(self.next(env, "2")[0], [P2, P1])
         # ...and healthy enough with a lower reserve.
         env = self.synced()
         self.set_usage(a=(200, payload(97, 31, 29)), b=(401, "HTTP 401: Unauthorized"))
-        self.assertEqual(self.next(env, "2", "--reserve", "2")[0], [P1, P2])
+        self.assertEqual(self.next(env, "2", "--reserve", "0.5")[0], [P1, P2])
+
+    # Windows hold different shares of the monthly allowance: rolling 20%, weekly 50%,
+    # monthly 100%. Remaining percents are compared in monthly-equivalent points, so a
+    # well-used weekly or monthly window does not outweigh a fresh rolling window.
+    def test_rolling_is_weighted_by_its_share_of_the_monthly_allowance(self):
+        env = self.synced()
+        # A: 69% left weekly (34.5 points), 70% left monthly (70), 100% left rolling (20) -> capacity 20.
+        # B: nothing used -> capacity 20. They are equally full in real capacity, so they take turns
+        # (B first only because the tie-break still gives the most monthly left the first pick).
+        self.set_usage(a=(200, payload(0, 31, 30)), b=(200, payload(0, 0, 0)))
+        self.assertEqual([self.next(env, "1")[0][0] for _ in range(4)], [P2, P1, P2, P1])
+
+    def test_a_used_weekly_window_alone_does_not_demote_an_account(self):
+        env = self.synced()
+        # A has 10% left in rolling (2 points); B has 30% left in rolling (6 points) even
+        # though B's weekly and monthly are untouched: rolling is the tighter window.
+        self.set_usage(a=(200, payload(90, 0, 0)), b=(200, payload(70, 0, 0)))
+        self.assertEqual(self.next(env, "1")[0], [P2])
+
+    def test_rolling_is_five_times_heavier_than_the_same_percent_of_monthly(self):
+        env = self.synced()
+        # A has 60% left monthly (60 points) but only 40% left rolling (8 points).
+        # B has 50% left monthly (50 points) and 70% left rolling (14 points).
+        # B has more real capacity, though raw percents would favour A.
+        self.set_usage(a=(200, payload(60, 0, 40)), b=(200, payload(30, 0, 50)))
+        self.assertEqual(self.next(env, "1")[0], [P2])
+
+    def test_tolerance_is_measured_in_monthly_equivalent_points(self):
+        env = self.synced()
+        self.set_usage(a=(200, payload(0, 0, 0)), b=(200, payload(20, 0, 0)))  # 4 points apart: 20 vs 16
+        self.assertEqual([self.next(env, "1")[0][0] for _ in range(3)], [P1, P1, P1])
+        env = self.synced()
+        self.set_usage(a=(200, payload(0, 0, 0)), b=(200, payload(20, 0, 0)))
+        self.assertEqual([self.next(env, "1", "--tolerance", "4")[0][0] for _ in range(2)], [P1, P2])
 
     def test_rate_limited_account_is_skipped(self):
         env = self.synced()
@@ -450,20 +485,23 @@ class RankingTests(PoolTestCase):
         self.set_usage(a=(200, payload(10, 10, 10)), b=(200, payload(13, 13, 13)))
         self.assertEqual([self.next(env, "1")[0][0] for _ in range(4)], [P1, P2, P1, P2])
 
-    def test_accounts_ten_points_apart_take_turns_by_default(self):
+    def test_accounts_at_the_default_tolerance_take_turns(self):
         env = self.synced()
+        # 10% vs 20% used in rolling (weekly/monthly untouched) is 18 vs 16 points: 2 apart,
+        # exactly the default tolerance, so they count as equally full.
         self.set_usage(a=(200, payload(10, 10, 10)), b=(200, payload(20, 20, 20)))
         self.assertEqual([self.next(env, "1")[0][0] for _ in range(2)], [P1, P2])
 
     def test_an_account_with_clearly_more_room_still_goes_first(self):
         env = self.synced()
-        self.set_usage(a=(200, payload(10, 10, 10)), b=(200, payload(21, 21, 21)))  # 11 points apart
+        # 10% vs 30% used in rolling is 18 vs 14 points: 4 apart, beyond the default tolerance.
+        self.set_usage(a=(200, payload(10, 10, 10)), b=(200, payload(30, 30, 30)))
         self.assertEqual([self.next(env, "1")[0][0] for _ in range(3)], [P1, P1, P1])
 
     def test_tolerance_decides_what_counts_as_similar(self):
         env = self.synced()
-        self.set_usage(a=(200, payload(10, 10, 10)), b=(200, payload(21, 21, 21)))
-        self.assertEqual([self.next(env, "1", "--tolerance", "15")[0][0] for _ in range(2)], [P1, P2])
+        self.set_usage(a=(200, payload(10, 10, 10)), b=(200, payload(30, 30, 30)))  # 4 points apart
+        self.assertEqual([self.next(env, "1", "--tolerance", "4")[0][0] for _ in range(2)], [P1, P2])
         env = self.synced()
         self.set_usage(a=(200, payload(10, 10, 10)), b=(200, payload(13, 13, 13)))
         self.assertEqual([self.next(env, "1", "--tolerance", "0")[0][0] for _ in range(3)], [P1, P1, P1])
